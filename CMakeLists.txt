@@ -193,6 +193,8 @@ if(XPT_BUILD_PLUGIN)
     "${CMAKE_SOURCE_DIR}/assets/backgrounds" "${CMAKE_BINARY_DIR}/package/EFB-XP/backgrounds")
   add_custom_command(TARGET XPTablet POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_directory
     "${CMAKE_SOURCE_DIR}/assets/docs" "${CMAKE_BINARY_DIR}/package/EFB-XP/docs")
+  add_custom_command(TARGET XPTablet POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_SOURCE_DIR}/SETUP.bat" "${CMAKE_BINARY_DIR}/package/EFB-XP/SETUP.bat")
   set_target_properties(XPTablet PROPERTIES
     PREFIX "" OUTPUT_NAME "EFB-XP" SUFFIX ".xpl"
     LIBRARY_OUTPUT_DIRECTORY "${XPT_OUT}" RUNTIME_OUTPUT_DIRECTORY "${XPT_OUT}")
