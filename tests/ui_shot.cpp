@@ -1,0 +1,2969 @@
+// Off-line pictures of the tablet: draws the real UI (src/tabletui.cpp) with Dear ImGui, clips it with the plugin's own clipper
+// (src/tabrender.cpp) and rasterizes the triangles in software into PNG files, so the layout can be checked without X-Plane or a GPU.
+// Also a smoke test: every app is opened and drawn at several screen shapes, and no triangle may leave the screen.
+//   ui_shot <out-dir> [scale]
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <sstream>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef XPT_UI_PNG
+#include <zlib.h>
+#endif
+
+#include "imgui.h"
+#include "imgui_internal.h"   // (the error log: ImGui's own record of unbalanced calls, which it shows on screen in the sim)
+#include "tabletui.h"
+#include "taxiroute.h"
+#include <map>
+#include <tuple>
+#include "arcade.h"
+#include "acars.h"
+#include "simbrief.h"
+#include "airspace_parse.h"
+#include "airlines.h"
+#include "tabrender.h"
+#include "samscan.h"
+#include <filesystem>
+#include "soft_raster.h"
+
+using namespace xpt;
+
+namespace {
+
+using xpt_test::Canvas;
+using xpt_test::raster;
+
+#ifdef XPT_UI_PNG
+void be32(std::string& s, uint32_t v) { for (int i = 3; i >= 0; --i) s.push_back((char)((v >> (8 * i)) & 255)); }
+void chunk(std::string& png, const char* type, const std::string& data) {
+    be32(png, (uint32_t)data.size());
+    const std::string td = std::string(type, 4) + data;
+    png += td;
+    be32(png, (uint32_t)crc32(0, (const Bytef*)td.data(), (uInt)td.size()));
+}
+bool writePng(const Canvas& cv, const std::string& path) {
+    std::string raw;
+    raw.reserve((size_t)cv.h * (cv.w * 3 + 1));
+    for (int y = 0; y < cv.h; ++y) {
+        raw.push_back(0);
+        for (int x = 0; x < cv.w; ++x)
+            for (int k = 0; k < 3; ++k) raw.push_back((char)(unsigned char)std::lround(std::min(1.0f, std::max(0.0f, cv.rgb[((size_t)y * cv.w + x) * 3 + k])) * 255));
+    }
+    uLongf zn = compressBound(raw.size());
+    std::string z(zn, '\0');
+    if (compress2((Bytef*)&z[0], &zn, (const Bytef*)raw.data(), raw.size(), 6) != Z_OK) return false;
+    z.resize(zn);
+    std::string png = "\x89PNG\r\n\x1a\n", ihdr;
+    be32(ihdr, (uint32_t)cv.w); be32(ihdr, (uint32_t)cv.h);
+    ihdr += std::string("\x08\x02\x00\x00\x00", 5);
+    chunk(png, "IHDR", ihdr);
+    chunk(png, "IDAT", z);
+    chunk(png, "IEND", "");
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    std::fwrite(png.data(), 1, png.size(), f);
+    std::fclose(f);
+    return true;
+}
+#else
+bool writePng(const Canvas&, const std::string&) { return true; }   // no zlib here: the frames are still drawn and rasterized
+#endif
+
+} // namespace
+
+static xpt::FlightPlan g_testPlan; static std::vector<xpt::MapState::Procedure> g_testProcs;
+static int installedApps() { int n = 0; for (int a = 0; a < APP_COUNT; ++a) n += appInstalled(a) && appVisible(a) ? 1 : 0; return n; }
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // (unbuffered: a crash in CI still shows every line printed before it)
+    const std::string out = argc > 1 ? argv[1] : ".";
+    const float scale = argc > 2 ? (float)std::atof(argv[2]) : 2.0f;
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    applyStyle();
+    Fonts fonts = loadFonts(scale);
+    fonts.wxLogo = (ImTextureID)(intptr_t)2;
+    fonts.logo = (ImTextureID)(intptr_t)3;
+    fonts.logoMask = (ImTextureID)(intptr_t)5;
+    fonts.icons = (ImTextureID)(intptr_t)4;
+    unsigned char* tex = nullptr;
+    int tw = 0, th = 0;
+    io.Fonts->GetTexDataAsAlpha8(&tex, &tw, &th);
+    io.Fonts->SetTexID((ImTextureID)(intptr_t)1);
+
+    {   // the aircraft top views, as the plugin reads them from its shapes folder
+        std::string text;
+        FILE* sf = std::fopen(XPT_SOURCE_DIR "/assets/shapes/aircraft_shapes.txt", "rb");
+        if (sf) { char buf[65536]; size_t n; while ((n = std::fread(buf, 1, sizeof buf, sf)) > 0) text.append(buf, n); std::fclose(sf); }
+        const int n = loadShapes(text);
+        if (n < 150) { std::printf("FAIL: only %d aircraft shapes read\n", n); return 1; }
+        for (const char* t : {"A319", "A20N", "A21N", "A339", "A346", "B736", "B738", "B39M", "MD82", "CRJ9", "CL60", "GL7T", "DH8D", "FA8X", "FA7X", "F2TH", "RFAL", "C172"})
+            if (!hasShape(t)) { std::printf("FAIL: no shape for %s\n", t); return 1; }
+    }
+    SimState s;
+    s.acfIcao = "A321"; s.zuluSec = 23 * 3600 + 7 * 60; s.onPanel = true;
+    s.panel[0] = 1024; s.panel[1] = 0; s.panel[2] = 800; s.panel[3] = 480;
+    s.panelEnabled = s.panelPowered = true; s.wxPlane = true; s.pixelScale = scale;
+    s.batteryPct = 86; s.charging = true;
+
+    int failures = 0;
+    {   // typing, a letter at a time: the lines already written never change (only the last line's last word may move down a line)
+        const std::string text = "CLEARED TO KORD VIA THE O'HARE FOUR DEPARTURE THEN AS FILED, MAINTAIN 5000 EXPECT FL350 10 MIN AFTER DEP, 124.35, SQUAWK 4521.  RWY 27L / 9R  ...";
+        for (float wrapW : {180.0f, 333.0f, 520.0f}) {
+            std::vector<std::string> prev;
+            for (size_t k = 1; k <= text.size(); ++k) {
+                const std::string v = text.substr(0, k);
+                std::vector<std::string> cur;
+                for (const auto& se : wrapLines(fonts.body, 15.0f * scale, v, wrapW * scale)) cur.push_back(v.substr(se.first, se.second - se.first));
+                bool bad = cur.size() < prev.size();
+                for (size_t i = 0; !bad && i + 1 < prev.size(); ++i) if (cur[i] != prev[i]) bad = true;
+                if (bad) { std::printf("FAIL: typing rewrapped an earlier line at %zu chars (width %.0f): '%s'\n", k, wrapW, prev.empty() ? "" : prev[0].c_str()); ++failures; break; }
+                prev = cur;
+            }
+        }
+    }
+    const float widths[] = {800, 640, 1024, 360};   // 5:3 (AviTab's shape), 4:3, wide, portrait
+    for (float W : widths) {
+        const float H = kLogicalH;
+        for (int app = APP_HOME; app < APP_COUNT; ++app) {
+            openApp(app);
+            std::vector<Batch> batches;
+            for (int frame = 0; frame < 3; ++frame) {
+                io.DisplaySize = ImVec2(W, H);
+                io.DeltaTime = 1.0f / 60.0f;
+                if (app == APP_SETTINGS) {   // press inside the touch test on the second frame
+                    io.AddMousePosEvent(W * 0.75f, H * 0.6f);
+                    io.AddMouseButtonEvent(0, frame >= 1);
+                } else {
+                    io.AddMouseButtonEvent(0, false);
+                    io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+                }
+                ImGui::NewFrame();
+                Actions act;
+                build(fonts, s, W, H, act);
+                ImGui::Render();
+                clipDrawData(ImGui::GetDrawData(), batches);
+            }
+            size_t tris = 0;
+            for (const Batch& b : batches) {
+                tris += b.i.size() / 3;
+                for (unsigned k : b.i)
+                    if (const ImDrawVert& v = b.v[k]; v.pos.x < -0.01f || v.pos.y < -0.01f || v.pos.x > W + 0.01f || v.pos.y > H + 0.01f) { std::printf("FAIL: drawn off the screen: %s at %gx%g (%.1f, %.1f)\n", appName(app), W, H, v.pos.x, v.pos.y); ++failures; break; }
+            }
+            if (tris == 0) { std::printf("FAIL: nothing drawn for %s at %gx%g\n", appName(app), W, H); ++failures; }
+            if (app != APP_HOME && appVisible(app) && currentApp() == APP_HOME) { std::printf("FAIL: %s did not open\n", appName(app)); ++failures; }
+            if (W == 800 && (app == APP_HOME || app == APP_SETTINGS || app == APP_MAP || app == APP_SIMBRIEF)) {
+                Canvas cv((int)(W * scale), (int)(H * scale));
+                raster(cv, batches, tex, tw, th, scale);
+                const std::string path = out + "/tablet_" + (app == APP_HOME ? "home" : app == APP_SETTINGS ? "settings" : app == APP_SIMBRIEF ? "browser" : "placeholder") + ".png";
+                if (!writePng(cv, path)) { std::printf("FAIL: cannot write %s\n", path.c_str()); ++failures; }
+            }
+        }
+    }
+    // brightness scaling keeps alpha and darkens colour
+    {
+        std::vector<Batch> b(1);
+        ImDrawVert v; v.pos = ImVec2(0, 0); v.uv = ImVec2(0, 0); v.col = IM_COL32(200, 100, 50, 128);
+        b[0].v.assign(3, v); b[0].i = {0, 1, 2};
+        scaleColors(b, 0.5f);
+        const ImU32 c = b[0].v[0].col;
+        if (((c >> IM_COL32_A_SHIFT) & 255) != 128 || ((c >> IM_COL32_R_SHIFT) & 255) != 100) { std::printf("FAIL: scaleColors\n"); ++failures; }
+    }
+    // settings: the text form round-trips, the two switchable icons follow their settings, a switched-off web app leaves the home screen
+    {
+        settings().showNavigraph = true; settings().showCharts = false; settings().showVatsim = true; settings().showForeflight = false;
+        settings().favorites = {APP_WEATHER, APP_MAP}; settings().order = {APP_SETTINGS, -1, APP_NOTES};   // a free place between two icons
+        settings().homePages = 4;   // (room for every app: full pages fill their gaps)
+        settings().winX = 140; settings().winY = 60; settings().winW = 1040; settings().winH = 624;   // the floating window, kept
+        const std::string txt = settingsToText();
+        settings() = Settings();
+        settingsFromText(txt);
+        const Settings& st = settings();
+        if (!st.showNavigraph || st.showCharts || !st.showVatsim || st.showLive || st.showForeflight || !st.showSimbrief) { std::printf("FAIL: settings round trip\n"); ++failures; }
+        int placed = 0;
+        for (int a : st.order) placed += a >= 0 ? 1 : 0;
+        if (st.favorites != std::vector<int>({APP_WEATHER, APP_MAP}) || st.order[0] != APP_SETTINGS || st.order[1] != -1 || st.order[2] != APP_NOTES || placed != installedApps() - 2) { std::printf("FAIL: layout round trip\n"); ++failures; }
+        if (st.winX != 140 || st.winY != 60 || st.winW != 1040 || st.winH != 624) { std::printf("FAIL: the floating window's place and size round trip\n"); ++failures; }
+        { Settings keep = settings(); settings() = Settings(); settingsFromText("window=1,2,3,4\n"); if (settings().winW != 0) { std::printf("FAIL: a window too small to keep is ignored\n"); ++failures; } settings() = keep; }
+        settings().homePages = 1;   // (back to the pages the apps need)
+        openApp(APP_NAVIGRAPH);
+        if (currentApp() != APP_BROWSER || browserChrome() || std::string(browserUrl()).find("navigraph") == std::string::npos) { std::printf("FAIL: the Navigraph icon\n"); ++failures; }
+        openApp(APP_HOME); openApp(APP_VATSIM);
+        if (std::string(browserUrl()).find("vatsim") == std::string::npos || std::string(appName(APP_VATSIM)) != "VATSIM Radar") { std::printf("FAIL: the VATSIM icon\n"); ++failures; }
+        openApp(APP_HOME);
+        openApp(APP_BROWSER);
+        if (!browserChrome()) { std::printf("FAIL: the Browser icon opens the full browser\n"); ++failures; }
+        if (appVisible(APP_FOREFLIGHT) || !appVisible(APP_SIMBRIEF)) { std::printf("FAIL: web app switch\n"); ++failures; }
+        // an older settings file (one charts icon set to Navigraph) shows the Navigraph icon
+        settings() = Settings(); settingsFromText("charts_provider=1\nshow_charts=1\nlive_provider=0\n");
+        if (!settings().showNavigraph || settings().showCharts) { std::printf("FAIL: older settings\n"); ++failures; }
+        settings() = Settings();
+    }
+    // Performance is gone (everywhere); Checklists are not offered in a ToLiss (it has its own)
+    {
+        SimState t = s; t.toliss = true;
+        openApp(APP_PERFORMANCE);
+        io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f;
+        ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render();
+        if (appVisible(APP_PERFORMANCE) || currentApp() != APP_HOME) { std::printf("FAIL: Performance must go in a ToLiss\n"); ++failures; }
+        { static std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b);   /* (kept, as the plugin keeps its own) */ Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_toliss.png"); }
+        openApp(APP_PERFORMANCE);
+        if (currentApp() != APP_HOME) { std::printf("FAIL: a hidden app must not open\n"); ++failures; }
+        ImGui::NewFrame(); build(fonts, s, 800, kLogicalH, act); ImGui::Render();
+        if (appVisible(APP_PERFORMANCE) || appVisible(APP_TRAFFIC) || !appVisible(APP_ROUTES)) { std::printf("FAIL: Performance and Traffic are gone, Flight Plan is there\n"); ++failures; }
+        if (appVisible(APP_CHECKLISTS) == false) { std::printf("FAIL: Checklists show outside a ToLiss\n"); ++failures; }
+    }
+    // dragging: press the first grid icon, carry it into the favorites bar, let go: it must now be a favorite
+    {
+        openApp(APP_HOME);
+        const float W = 800, H = kLogicalH;
+        const int first = APP_MAP;   // default order: Map is the first icon, top-left
+        std::vector<Batch> batches;
+        auto frame = [&](float x, float y, bool down) {
+            io.DisplaySize = ImVec2(W, H); io.DeltaTime = 1.0f / 60.0f;
+            io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, down);
+            ImGui::NewFrame(); Actions act; build(fonts, s, W, H, act); ImGui::Render();
+            clipDrawData(ImGui::GetDrawData(), batches);
+        };
+        settings() = Settings(); settings().favorites = {APP_WEATHER, APP_CHARTS};
+        frame(-1000, -1000, false); frame(-1000, -1000, false);
+        const float cols = std::floor((W - 24) / 104), gx = std::floor((W - cols * 104) * 0.5f) + 52;
+        float gy = 0;   // find the first row: probe downwards until a press picks the icon up
+        frame(gx, 60, false); frame(gx, 60, false);
+        // hold the icon (it wiggles after a moment), then carry it into the favorites bar
+        for (gy = 40; gy < 300; gy += 10) { frame(gx, gy, false); frame(gx, gy, true); for (int k = 0; k < 55; ++k) frame(gx, gy, true);
+            frame(gx + 40, gy + 40, true); frame(gx + 40, gy + 40, true);
+            frame(W * 0.5f, H - 40, true); frame(W * 0.5f, H - 40, true);
+            { Canvas cv((int)(W * scale), (int)(H * scale)); raster(cv, batches, tex, tw, th, scale); writePng(cv, out + "/tablet_drag.png"); }
+            frame(W * 0.5f, H - 40, false); frame(W * 0.5f, H - 40, false);
+            bool fav = false;
+            for (int a : settings().favorites) fav = fav || a == first;
+            if (fav) break;
+            if (currentApp() != APP_HOME) openApp(APP_HOME);
+        }
+        bool fav = false;
+        for (int a : settings().favorites) fav = fav || a == first;
+        if (!fav || settings().favorites.size() != 3) { std::printf("FAIL: drag to favorites\n"); ++failures; }
+        if (!takeSettingsChanged()) { std::printf("FAIL: a rearranged home screen must be saved\n"); ++failures; }
+        // an icon dropped on a free place stays there (the places between are left free)
+        {
+            int last = 20;   // the first page's last place, made free
+            if (settings().order[last] >= 0) { settings().order.push_back(settings().order[last]); settings().order[last] = -1; }
+            int app = -1, from = -1;
+            for (int i = 0; i < (int)settings().order.size(); ++i) if (settings().order[i] >= 0 && appVisible(settings().order[i])) { app = settings().order[i]; from = i; break; }
+            const float cx = std::floor((W - cols * 104) * 0.5f) + (last % (int)cols) * 104 + 52;
+            const float rowsN = std::floor(((H - 90 - 10 - 6) - 28 - 10) / 100);
+            const float gy0 = 28 + std::max(6.0f, std::floor(((H - 90 - 10 - 6) - 28 - rowsN * 100) * 0.5f));
+            const float cy = gy0 + (last / (int)cols) * 100 + 36;
+            const float fx = std::floor((W - cols * 104) * 0.5f) + (from % (int)cols) * 104 + 52, fy = gy0 + (from / (int)cols) * 100 + 36;
+            frame(fx, fy, false); frame(fx, fy, true); frame(fx + 20, fy + 10, true); frame(cx, cy, true); frame(cx, cy, true); frame(cx, cy, false); frame(cx, cy, false);
+            if (settings().order[last] != app || settings().order[from] != -1) { std::printf("FAIL: an icon put on a free place (%d at %d, %d at %d)\n", settings().order[last], last, settings().order[from], from); ++failures; }
+            { Canvas cv((int)(W * scale), (int)(H * scale)); batches.clear(); frame(-1000, -1000, false); raster(cv, batches, tex, tw, th, scale); writePng(cv, out + "/tablet_arrange.png"); }
+            frame(56, H - 28, false); frame(56, H - 28, true); frame(56, H - 28, false);   // + : its menu
+            { Canvas cv((int)(W * scale), (int)(H * scale)); batches.clear(); frame(-1000, -1000, false); raster(cv, batches, tex, tw, th, scale); writePng(cv, out + "/tablet_arrange_menu.png"); }
+            frame(56, H - 28, false); frame(56, H - 28, true); frame(56, H - 28, false);   // and shut again
+            {   // Compress, beside Done (above it where the favorites bar leaves no room): everything slides up, no place left open
+                auto gaps = [&]() { int lastUsed = -1, n = 0; const auto& o = settings().order; for (int i = 0; i < (int)o.size(); ++i) if (o[i] >= 0 && appVisible(o[i])) lastUsed = i;
+                                    for (int i = 0; i < lastUsed; ++i) if (o[i] < 0 || !appVisible(o[i])) ++n; return n; };
+                std::vector<int> before;
+                for (int e : settings().order) if (e >= 0 && appVisible(e)) before.push_back(e);
+                if (gaps() == 0) { std::printf("FAIL: (test) Compress needs an open place to close\n"); ++failures; }
+                const float slots = (float)std::max(0, std::min(kMaxFavorites, settings().favoriteSlots));
+                const bool beside = W - 96 - 8 - 104 >= (slots > 0 ? (W + slots * 86) * 0.5f + 12 : 0) + 6;
+                const float bx = beside ? W - 96 - 8 - 52 : W - 68, by = beside ? H - 28 : H - 68;
+                frame(bx, by, false); frame(bx, by, true); frame(bx, by, false);
+                frame(-1000, -1000, false); frame(-1000, -1000, false);
+                { Canvas cv((int)(W * scale), (int)(H * scale)); batches.clear(); frame(-1000, -1000, false); raster(cv, batches, tex, tw, th, scale); writePng(cv, out + "/tablet_arrange_compressing.png"); }
+                for (int k = 0; k < 40; ++k) frame(-1000, -1000, false);
+                std::vector<int> after;
+                for (int e : settings().order) if (e >= 0 && appVisible(e)) after.push_back(e);
+                if (gaps() != 0) { std::printf("FAIL: Compress closes the open places (%d left)\n", gaps()); ++failures; }
+                if (after != before) { std::printf("FAIL: Compress keeps everything, in its order\n"); ++failures; }
+                { Canvas cv((int)(W * scale), (int)(H * scale)); batches.clear(); frame(-1000, -1000, false); raster(cv, batches, tex, tw, th, scale); writePng(cv, out + "/tablet_arrange_compressed.png"); }
+            }
+            // an icon dropped on another icon: the two change places, nothing else moves
+            {
+                std::vector<int> at;
+                for (int i = 0; i < (int)settings().order.size() && at.size() < 3; ++i) if (settings().order[i] >= 0 && appVisible(settings().order[i])) at.push_back(i);
+                if (at.size() >= 3) {
+                    const int i = at[0], j = at[2], ai = settings().order[i], aj = settings().order[j], mid = settings().order[at[1]];
+                    auto px = [&](int k) { return std::floor((W - cols * 104) * 0.5f) + (k % (int)cols) * 104 + 52; };
+                    auto py = [&](int k) { return gy0 + (k / (int)cols) * 100 + 36; };
+                    frame(px(i), py(i), false); frame(px(i), py(i), true); frame(px(i) + 20, py(i) + 10, true); frame(px(j), py(j), true); frame(px(j), py(j), true); frame(px(j), py(j), false); frame(px(j), py(j), false);
+                    if (settings().order[i] != aj || settings().order[j] != ai || settings().order[at[1]] != mid) { std::printf("FAIL: icons dropped on each other must swap\n"); ++failures; }
+                }
+            }
+            frame(W - 56, H - 28, false); frame(W - 56, H - 28, true); frame(W - 56, H - 28, false); frame(-1000, -1000, false);   // Done
+        }
+        settings() = Settings();
+    }
+    // the favorites bar's size: 4 by default; made smaller, the extra favorites go back to the grid and nothing is lost
+    {
+        settings() = Settings();
+        if (settings().favoriteSlots != 4 || settings().favorites.size() != 4) { std::printf("FAIL: favorites default\n"); ++failures; }
+        settings().favoriteSlots = 2;
+        const std::string txt = settingsToText();
+        settings() = Settings();
+        settingsFromText(txt);
+        if (settings().favoriteSlots != 2 || settings().favorites.size() != 2 || std::find(settings().order.begin(), settings().order.end(), (int)APP_WEATHER) == settings().order.end()) { std::printf("FAIL: favorites bar size\n"); ++failures; }
+        settingsFromText("favorite_slots=9\n");
+        if (settings().favoriteSlots != kMaxFavorites) { std::printf("FAIL: favorites bar size limit\n"); ++failures; }
+        // 0 takes the bar away: every favorite returns to the grid, and the home screen still draws
+        settings() = Settings(); settings().favoriteSlots = 0;
+        settingsFromText(settingsToText());
+        if (!settings().favorites.empty() || std::count_if(settings().order.begin(), settings().order.end(), [](int a) { return a >= 0; }) != installedApps()) { std::printf("FAIL: favorites bar off\n"); ++failures; }
+        openApp(APP_HOME);
+        std::vector<Batch> b;
+        for (int i = 0; i < 2; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+            ImGui::NewFrame(); Actions act; build(fonts, s, 800, kLogicalH, act); ImGui::Render(); clipDrawData(ImGui::GetDrawData(), b); }
+        { Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_nobar.png"); }
+        // Charts switched off: its icon goes, the setting is kept, and Settings still draws (with the source choice greyed out)
+        settings() = Settings(); settings().showCharts = false;
+        settingsFromText(settingsToText());
+        if (settings().showCharts || appVisible(APP_CHARTS)) { std::printf("FAIL: charts switch\n"); ++failures; }
+        openApp(APP_SETTINGS);
+        for (int i = 0; i < 2; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); ImGui::NewFrame(); Actions act; build(fonts, s, 800, kLogicalH, act); ImGui::Render(); clipDrawData(ImGui::GetDrawData(), b); }
+        { Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_settings_off.png"); }
+        settings() = Settings();
+    }
+    // Weather: with WXPlane the page hands its area (below the title bar) to the host; without it, or with one too old, it does not
+    {
+        auto run = [&](SimState t) { openApp(APP_WEATHER); for (int i = 0; i < 2; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(400, 300); io.AddMouseButtonEvent(0, false);
+            ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); } };
+        SimState t = s; t.wxPlane = true; t.wxEmbed = 1;
+        run(t);
+        const EmbedArea e = embedArea();
+        { std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_weather.png"); }
+        if (!e.active || e.x != 0 || e.y < 60 || e.w != 800 || std::fabs(e.y + e.h - kLogicalH) > 0.01f) { std::printf("FAIL: weather embed area\n"); ++failures; }
+        if (std::fabs(e.mx - 400) > 0.01f || std::fabs(e.my - (300 - e.y)) > 0.01f || e.down) { std::printf("FAIL: weather embed pointer\n"); ++failures; }
+        {   // WXPlane's airport search typed in: the tablet's keys open under WXPlane (drawn only above them), and what is typed goes to it
+            SimState k = t; k.wxWantsText = true;
+            run(k); run(k);
+            const EmbedArea ke = embedArea();
+            if (!tabletTyping() || ke.visH <= 50 || ke.visH >= ke.h - 20) { std::printf("FAIL: WXPlane's field: the tablet's keys (typing %d, shown %.0f of %.0f)\n", (int)tabletTyping(), ke.visH, ke.h); ++failures; }
+            { std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_weather_typing.png"); }
+            takeWxKeys();
+            tabletKey('E', true); tabletKey('G', true); tabletKey(8, false); tabletKey(13, false);
+            const std::vector<unsigned> got = takeWxKeys();
+            if (got != std::vector<unsigned>{'E', 'G', 8, 13}) { std::printf("FAIL: the keys for WXPlane (%zu)\n", got.size()); ++failures; }
+            k.wxWantsText = false; run(k);
+            if (tabletTyping() || embedArea().visH < embedArea().h - 0.5f) { std::printf("FAIL: WXPlane's field let go: the keys close\n"); ++failures; }
+        }
+        t.wxEmbed = -1; run(t);
+        if (!embedArea().active) { std::printf("FAIL: WXPlane is asked every frame, answered or not\n"); ++failures; }
+        if (embedArea().mx > -1e8f || embedArea().down) { std::printf("FAIL: while WXPlane does not draw, the built-in page keeps the pointer\n"); ++failures; }
+        { std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_weather_wx_old.png"); }
+        t.wxPlane = false; t.wxEmbed = 0; run(t);
+        if (embedArea().active) { std::printf("FAIL: no WXPlane, no area\n"); ++failures; }
+        openApp(APP_HOME); run(s); openApp(APP_HOME);
+        io.DisplaySize = ImVec2(800, kLogicalH); ImGui::NewFrame(); { Actions act; build(fonts, s, 800, kLogicalH, act); } ImGui::Render();
+        if (embedArea().active) { std::printf("FAIL: the area is only for the Weather page\n"); ++failures; }
+    }
+    // Settings: the brightness slider moves and is kept; the touch test's Clear button clears (it lies inside the touch area)
+    {
+        settings() = Settings();
+        openApp(APP_SETTINGS);
+        const float W = 800, H = kLogicalH;
+        auto frame = [&](float x, float y, bool down) {
+            io.DisplaySize = ImVec2(W, H); io.DeltaTime = 1.0f / 60.0f;
+            io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, down);
+            ImGui::NewFrame(); Actions act; build(fonts, s, W, H, act); ImGui::Render();
+        };
+        frame(-1000, -1000, false); frame(-1000, -1000, false);
+        // Display (the sidebar's second entry), then drag the brightness slider from its right end to its left
+        frame(80, 154, false); frame(80, 154, true); frame(80, 154, false); frame(80, 154, false);
+        frame(362, 125, false); frame(362, 125, true); frame(215, 125, true); frame(215, 125, true); frame(215, 125, false); frame(215, 125, false);
+        for (int k = 0; k < 30; ++k) frame(-1000, -1000, false);   // the knob glides to where it was let go
+        if (settings().brightness > 0.6f || settings().brightness < 0.1f) { std::printf("FAIL: brightness slider (%.2f)\n", settings().brightness); ++failures; }
+        const std::string txt = settingsToText();
+        const float set = settings().brightness;
+        settings() = Settings(); settingsFromText(txt);
+        if (std::fabs(settings().brightness - set) > 0.011f) { std::printf("FAIL: brightness is not kept\n"); ++failures; }
+        // back to General: marks in the touch test, then Clear (bottom right of the area)
+        frame(80, 112, false); frame(80, 112, true); frame(80, 112, false); frame(80, 112, false);
+        frame(600, 330, false); frame(600, 330, true); frame(640, 360, true); frame(680, 380, true); frame(680, 380, false); frame(680, 380, false);
+        if (touchTestCount() < 2) { std::printf("FAIL: touch test marks (%d)\n", touchTestCount()); ++failures; }
+        const float cx = W - 18 - 42, cy = H - 14 - 22;
+        frame(cx, cy, false); frame(cx, cy, false); frame(cx, cy, true); frame(cx, cy, true); frame(cx, cy, false); frame(cx, cy, false);
+        if (touchTestCount() != 0) { std::printf("FAIL: the touch test's Clear button (%d marks left)\n", touchTestCount()); ++failures; }
+        settings() = Settings();
+    }
+    // The built-in Weather page (no WXPlane) and the Ground page, with data and without: drawn, pictured, and the Ground page's
+    // buttons ask for the right things
+    {
+        auto shot = [&](const SimState& t, int app, const char* name) {
+            openApp(app);
+            std::vector<Batch> b;
+            for (int i = 0; i < 6; ++i) {   // a few long frames: eased things (the map's zoom) settle
+                io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.25f; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); b.clear(); clipDrawData(ImGui::GetDrawData(), b); }
+            io.DeltaTime = 1.0f / 60.0f;
+            if (b.empty()) { std::printf("FAIL: %s not drawn\n", name); ++failures; }
+            Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_" + name + ".png");
+        };
+        SimState t = s; t.wxPlane = false;
+        shot(t, APP_WEATHER, "weather_nodata");
+        if (std::string(appName(APP_WEATHER)) != "Weather") { std::printf("FAIL: without WXPlane the icon is Weather\n"); ++failures; }
+        t.wx.valid = true; t.wx.windDir = 240; t.wx.windKt = 14; t.wx.visSm = 7; t.wx.tempC = 12; t.wx.dewC = 8; t.wx.qnhHpa = 1009; t.wx.rain = 0.2f; t.wx.altFt = 4200;
+        t.wx.clouds = 3; const float cb[3] = {2800, 9000, 24000}, ct[3] = {5200, 11500, 26000}, cc[3] = {0.45f, 0.7f, 0.2f};
+        for (int i = 0; i < 3; ++i) { t.wx.cloudBaseFt[i] = cb[i]; t.wx.cloudTopFt[i] = ct[i]; t.wx.cloudCover[i] = cc[i]; }
+        t.wx.aloft = 13; for (int i = 0; i < 13; ++i) { t.wx.aloftFt[i] = 3000.0f + i * 3500.0f; t.wx.aloftDir[i] = 230.0f + i * 4; t.wx.aloftKt[i] = 12.0f + i * 7; }
+        shot(t, APP_WEATHER, "weather_builtin");
+        if (embedArea().active) { std::printf("FAIL: the built-in weather page hands nothing to WXPlane\n"); ++failures; }
+        shot(s, APP_HOME, "home_wxplane");
+        if (std::string(appName(APP_WEATHER)) != "WXPlane") { std::printf("FAIL: with WXPlane the icon is WXPlane\n"); ++failures; }
+        shot(t, APP_GROUND, "ground_generic");
+        // the App Store, Games, VATSIM's page; the home screen with widgets, a folder and a second page
+        shot(t, APP_APPSTORE, "appstore");
+        {   // Aircraft Management: the Cabin app
+            auto tp = [&](float x, float y) { for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); } };
+            openApp(APP_APPSTORE);
+            tp(487, 99);
+            for (int k = 0; k < 10; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); }
+            shot(t, APP_APPSTORE, "appstore_aircraft");
+            openApp(APP_APPSTORE); tp(33, 99);   // (back to All)
+        }
+        {   // its search: typed, the apps that match (from every category)
+            auto tp = [&](float x, float y) { for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); } };
+            tp(680, 99); for (char c : std::string("log")) tabletKey(c, true);
+            if (!tabletTyping()) { std::printf("FAIL: the App Store's search takes typing (its keyboard comes up)\n"); ++failures; }
+            {   // as it is while typing, the keyboard up (shot() would close it)
+                std::vector<Batch> b;
+                for (int i = 0; i < 12; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.05f; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                    ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); b.clear(); clipDrawData(ImGui::GetDrawData(), b); }
+                io.DeltaTime = 1.0f / 60.0f;
+                Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_appstore_search_typing.png");
+            }
+            shot(t, APP_APPSTORE, "appstore_search");
+            tabletKey(13, false); tp(770, 99);   // (put away, then cleared: its x, beside the field)
+        }
+        {   // XGSE installed: the GSE icon and page are XGSE's; it draws there (owner 1), or XPTablet's page stays while it does not
+            SimState x = t; x.xgse = true; x.xgseEmbed = 0;
+            shot(x, APP_GROUND, "gse_xgse_opening");
+            if (!embedArea().active || embedArea().owner != 1) { std::printf("FAIL: the GSE page hands its area to XGSE\n"); ++failures; }
+            if (std::string(appName(APP_GROUND)) != "XGSE") { std::printf("FAIL: with XGSE the icon is XGSE\n"); ++failures; }
+            shot(x, APP_HOME, "home_xgse");
+            x.xgseEmbed = -1;
+            shot(x, APP_GROUND, "gse_xgse_old");
+            if (!embedArea().active || embedArea().owner != 1 || embedArea().mx > -1e8f) { std::printf("FAIL: an XGSE that does not draw: XPTablet's GSE page, no pointer to XGSE\n"); ++failures; }
+            SimState nx = t; nx.xgse = false;
+            shot(nx, APP_GROUND, "ground_generic");
+            if (embedArea().active || std::string(appName(APP_GROUND)) != "GSE") { std::printf("FAIL: without XGSE the GSE page is XPTablet's own\n"); ++failures; }
+            {   // the colours XGSE is sent (xgse_embed.h): the accent and the bottom of the background, 0xRRGGBB, never both 0
+                unsigned ac = 0, sky = 0; themeColors(ac, sky);
+                if ((ac >> 24) != 0 || (sky >> 24) != 0 || (ac == 0 && sky == 0)) { std::printf("FAIL: the theme's colours for XGSE (%06X %06X)\n", ac, sky); ++failures; }
+            }
+            SimState wx = s; shot(wx, APP_WEATHER, "weather_owner");
+            if (embedArea().active && embedArea().owner != 0) { std::printf("FAIL: the Weather page's area is WXPlane's\n"); ++failures; }
+        }
+        { const int keep = settings().wallpaper;
+          settings().wallpaper = 5; shot(t, APP_HOME, "home_noir"); shot(t, APP_SETTINGS, "settings_noir");
+          settings().wallpaper = 6; shot(t, APP_HOME, "home_cloud"); shot(t, APP_MAP, "map_cloud");
+          settings().wallpaper = 8; shot(t, APP_HOME, "home_custom");
+          settings().wallpaper = keep; }
+        shot(t, APP_GAMES, "games");
+        {   // a Custom background's colours from its picture: a sunset gives an orange accent, a green aurora a green one, grey the blue
+            const int W = 200, H = 120;
+            auto make = [&](int kind) {
+                std::vector<unsigned char> px((size_t)W * H * 4);
+                for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+                    unsigned char* q = &px[((size_t)y * W + x) * 4]; const float t = (float)y / H;
+                    if (kind == 0) { q[0] = (unsigned char)(250 - 150 * t); q[1] = (unsigned char)(150 - 110 * t); q[2] = (unsigned char)(70 + 80 * t); }
+                    else if (kind == 1) { const bool band = std::fabs(t - 0.4f) < 0.12f; q[0] = 8; q[1] = band ? 210 : 14; q[2] = band ? 110 : 34; }
+                    else { q[0] = q[1] = q[2] = (unsigned char)(60 + 100 * t); }
+                    q[3] = 255;
+                }
+                int avg, acc; pictureColors(px.data(), W, H, avg, acc); return std::make_pair(avg, acc);
+            };
+            auto hueOf = [](int c) { const float R = (c >> 16 & 255) / 255.f, G = (c >> 8 & 255) / 255.f, B = (c & 255) / 255.f, mx = std::max(R, std::max(G, B)), mn = std::min(R, std::min(G, B)), d = mx - mn;
+                if (d <= 0) return -1.0f; float h = mx == R ? std::fmod((G - B) / d, 6.0f) : mx == G ? (B - R) / d + 2 : (R - G) / d + 4; if (h < 0) h += 6; return h * 60; };
+            const auto sun = make(0), aur = make(1), grey = make(2);
+            std::printf("picture colours: sunset bg %06X accent %06X (hue %.0f), aurora bg %06X accent %06X (hue %.0f), grey accent %06X\n", sun.first, sun.second, hueOf(sun.second), aur.first, aur.second, hueOf(aur.second), grey.second);
+            if (hueOf(sun.second) < 0 || hueOf(sun.second) > 50) { std::printf("FAIL: a sunset's accent is orange\n"); ++failures; }
+            if (hueOf(aur.second) < 120 || hueOf(aur.second) > 175) { std::printf("FAIL: an aurora's accent is green\n"); ++failures; }
+            if (grey.second != 0x46A0FF) { std::printf("FAIL: a grey picture's accent is the tablet's blue\n"); ++failures; }
+            const int mxA = std::max(sun.second >> 16 & 255, std::max(sun.second >> 8 & 255, sun.second & 255));
+            if (mxA < 220) { std::printf("FAIL: the accent is bright enough to read\n"); ++failures; }
+        }
+        {   // xPilot's commands as buttons on the VATSIM page (only those found)
+            SimState u = t; u.xpilotCmds = {"xpilot/toggle_nearby_atc", "xpilot/toggle_text_message_console", "xpilot/toggle_notification_panel", "xpilot/toggle_aircraft_labels", "xpilot/toggle_tcas", "xpilot/toggle_default_atis", "xpilot/split_audio_channels"};
+            u.xpilotLogin = 1; u.xpilotCallsign = "AAL1234"; u.xpilotCom1 = "SBN_TWR"; u.xpilotAircraft = 14;
+            const auto keepInst = settings().installed; settings().installed.push_back("vatsimhub");
+            shot(u, APP_VATSIMHUB, "vatsimhub_group");
+            settings().installed.push_back("xpilot"); layoutHome();   // (installed in an earlier build)
+            if (appVisible(APP_XPILOT)) { std::printf("FAIL: xPilot is not an app of its own\n"); ++failures; }
+            auto tp0 = [&](float x, float y) { for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); } };
+            tp0(-100, -100); tp0(670, 360);   // (the xPilot page, from the VATSIM app's bubble)
+            if (currentApp() != APP_XPILOT) { std::printf("FAIL: the xPilot page from the VATSIM app (%d)\n", currentApp()); ++failures; }
+            {   std::vector<Batch> b;
+                for (int i = 0; i < 12; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.05f; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                    ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); b.clear(); clipDrawData(ImGui::GetDrawData(), b); }
+                io.DeltaTime = 1.0f / 60.0f;
+                Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_xpilot_page.png"); }
+            std::string pressed;
+            for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(130, 200); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); if (!act.xpilotCmd.empty()) pressed = act.xpilotCmd; }
+            if (pressed != "xpilot/toggle_text_message_console") { std::printf("FAIL: xPilot's Messages button (%s)\n", pressed.c_str()); ++failures; }
+            {   // opened from the VATSIM app, Back goes back to it (and from there, Home)
+                auto tp = [&](float x, float y) { for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                    ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); } };
+                openApp(APP_VATSIMHUB); tp(-100, -100);
+                tp(670, 360);   // the xPilot bubble (bottom right)
+                if (currentApp() != APP_XPILOT) { std::printf("FAIL: the VATSIM app's xPilot bubble (%d)\n", currentApp()); ++failures; }
+                tp(40, 50);     // Back
+                if (currentApp() != APP_VATSIMHUB) { std::printf("FAIL: Back from xPilot opened in VATSIM goes to VATSIM (%d)\n", currentApp()); ++failures; }
+                tp(130, 150);   // Stats: a web page in the VATSIM group
+                if (currentApp() != APP_BROWSER) { std::printf("FAIL: the VATSIM app's Stats bubble\n"); ++failures; }
+                tp(40, 50);
+                if (currentApp() != APP_VATSIMHUB) { std::printf("FAIL: Back from VATSIM's Stats goes to VATSIM (%d)\n", currentApp()); ++failures; }
+                tp(40, 50);
+                if (currentApp() != APP_HOME) { std::printf("FAIL: Back from VATSIM goes Home (%d)\n", currentApp()); ++failures; }
+            }
+            settings().installed = keepInst;
+        }
+        {   // ACARS: Hoppie's answers read, the URL made; the page logs on, asks for a PDC, answers a climb with WILCO
+            std::vector<AcarsMsg> got; std::string err;
+            if (!acarsParse("ok {KSBN telex {PDC AAV12 CLRD TO KDTW}} {KSBN cpdlc {/data2/7//WU/CLIMB TO @FL240@}}", got, err) || got.size() != 2 || got[0].text != "PDC AAV12 CLRD TO KDTW"
+                || got[1].min != 7 || got[1].ra != "WU" || got[1].text != "CLIMB TO FL240") { std::printf("FAIL: ACARS poll answer read (%d)\n", (int)got.size()); ++failures; }
+            got.clear(); if (acarsParse("error {illegal logon code}", got, err) || err != "illegal logon code") { std::printf("FAIL: ACARS error read: %s\n", err.c_str()); ++failures; }
+            if (acarsUrl("ab c", "AAV12", "KSBN", "telex", "HI/THERE") != "https://www.hoppie.nl/acars/system/connect.html?logon=ab+c&from=AAV12&to=KSBN&type=telex&packet=HI%2FTHERE") { std::printf("FAIL: ACARS url\n"); ++failures; }
+            if (cpdlcPacket(3, 7, "N", "WILCO") != "/data2/3/7/N/WILCO" || cpdlcPacket(4, 0, "Y", "REQUEST LOGON") != "/data2/4//Y/REQUEST LOGON") { std::printf("FAIL: CPDLC packet\n"); ++failures; }
+            const auto keepInst = settings().installed; settings().installed.push_back("acars"); settings().hoppieCode = "secret";
+            SimState u = t; u.plan.loaded = true; u.plan.callsign = "AAV12"; u.plan.origin = "KSBN"; u.plan.dest = "KDTW"; u.acfIcao = "A20N"; u.map.utc = 1763640000;
+            std::vector<Actions::AcarsOut> sent; std::string from;
+            auto fr = [&](float x, float y, bool d) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); for (auto& o : act.acarsOut) sent.push_back(o); from = act.acarsFrom; };
+            auto tap = [&](float x, float y) { fr(x, y, false); fr(x, y, true); fr(x, y, true); fr(x, y, false); };
+            openApp(APP_ACARS); fr(-100, -100, false);
+            if (from != "AAV12") { std::printf("FAIL: ACARS polls as the plan's callsign (%s)\n", from.c_str()); ++failures; }
+            tap(200, 154); for (char c : std::string("ksbn")) tabletKey(c, true); tabletKey(13, false);   // the station field, typed (Enter puts the keys away)
+            fr(-100, -100, false);
+            tap(330, 154);                                     // CPDLC Logon
+            tap(700, 154);                                     // Request PDC
+            if (sent.size() != 2 || sent[0].to != "KSBN" || sent[0].packet.find("/Y/REQUEST LOGON") == std::string::npos || sent[1].packet.find("REQUEST PREDEP CLEARANCE AAV12 A20N TO KDTW AT KSBN") != 0) {
+                std::printf("FAIL: ACARS logon and PDC sent (%d)\n", (int)sent.size()); for (auto& o : sent) std::printf("  %s %s %s\n", o.to.c_str(), o.type.c_str(), o.packet.c_str()); ++failures; }
+            AcarsMsg acc; acc.station = "KSBN"; acc.type = "cpdlc"; acc.text = "LOGON ACCEPTED"; acc.ra = "NE"; acc.min = 1; u.acars.inbox.push_back(acc);
+            AcarsMsg pdc; pdc.station = "KSBN"; pdc.type = "telex"; pdc.text = "PDC AAV12 CLRD TO KDTW VIA GIJ THEN AS FILED. SQUAWK 4521"; u.acars.inbox.push_back(pdc);
+            AcarsMsg clb; clb.station = "KSBN"; clb.type = "cpdlc"; clb.text = "CLIMB TO AND MAINTAIN FL240"; clb.ra = "WU"; clb.min = 9; u.acars.inbox.push_back(clb);
+            u.acars.status = "Connected, checked every minute";
+            fr(-100, -100, false); fr(-100, -100, false);
+            shot(u, APP_ACARS, "acars");
+            sent.clear();
+            tap(550, 291);   // WILCO, on the climb (the newest message, at the top)
+            if (sent.size() != 1 || sent[0].packet.find("/9/N/WILCO") == std::string::npos) { std::printf("FAIL: ACARS WILCO (%d %s)\n", (int)sent.size(), sent.empty() ? "" : sent[0].packet.c_str()); ++failures; }
+            fr(-100, -100, false); shot(u, APP_ACARS, "acars_wilco");
+            settings().installed = keepInst; settings().hoppieCode.clear();
+        }
+        {   // the plan's procedures from a CIFP file: KSBN's SID by its runway and the route's transition, KORD's STAR and ILS 28C to the runway
+            FlightPlan p; p.loaded = true; p.origin = "KSBN"; p.originRunway = "27"; p.sid = "SBN2"; p.dest = "KORD"; p.destRunway = "28C"; p.star = "WATSN4";
+            struct Fx { const char* id; double lat, lon; };
+            static const Fx fixes[] = {{"KSBN", 41.7087, -86.3173}, {"KORD", 41.9786, -87.9048}, {"SBN", 41.62, -86.36}, {"ZEGEN", 41.74, -86.52}, {"GIJ", 41.7685, -86.3186},
+                {"PMM", 42.4644, -86.1059}, {"OBK", 42.2206, -87.952}, {"WATSN", 42.05, -87.7}, {"VEECK", 42.03, -87.48}, {"FYTTE", 42.1, -87.6}, {"DEGEE", 41.9893, -87.602},
+                {"KURKK", 41.9876, -87.713}, {"ROWLS", 41.9866, -87.772}};
+            for (const char* id : {"KSBN", "GIJ", "PMM", "OBK", "KORD"}) for (const Fx& f : fixes) if (!std::strcmp(f.id, id)) { FlightPlan::Leg l; l.ident = id; l.lat = f.lat; l.lon = f.lon; p.legs.push_back(l); }
+            auto cifp = [](const std::string& icao) -> std::string {
+                if (icao == "KSBN") return "RWY:RW27,      ,      ,00799, ,ISBN,1,   ;N41421140,W086181290,0000;\nRWY:RW09,      ,      ,00799, ,     , ,   ;N41421140,W086200000,0000;\n"
+                    "SID:010,1,SBN2,RW09,,,,,VA\nSID:015,1,SBN2,RW09,ROWLS,K5,P,C,TF\nSID:010,1,SBN2,RW27, , , , , , , ,VA, , , , , , , , ,2700, , ,01500\nSID:020,1,SBN2,RW27,ZEGEN,K5,P,C,TF\nSID:030,2,SBN2,ALL,SBN,K5,D,,TF\nSID:040,3,SBN2,GIJ,GIJ,K5,D,,TF\nSID:050,3,SBN2,PMM,PMM,K5,D,,TF\n";
+                if (icao == "KORD") return "RWY:RW28C,      ,      ,00668, ,IORD,1,   ;N41591350,W087515750,0000;\n"
+                    "STAR:010,4,WATSN4,OBK,OBK,K5,D,,IF\nSTAR:020,4,WATSN4,OBK,WATSN,K5,P,C,TF\nSTAR:030,5,WATSN4,ALL,FYTTE,K5,P,C,TF\nSTAR:040,6,WATSN4,RW28C,VEECK,K5,P,C,TF\n"
+                    "APPCH:005,A,R28C,VEECK,VEECK,K5,P,C,IF\nAPPCH:006,R,R28C,,KURKK,K5,P,C,IF\nAPPCH:010,A,I28C,VEECK,VEECK,K5,P,C,IF\nAPPCH:020,I,I28C,,DEGEE,K5,P,C,IF\nAPPCH:030,I,I28C,,KURKK,K5,P,C,TF\nAPPCH:040,I,I28C,,RW28C,K5,P,G,TF\nAPPCH:050,I,I28C,,ROWLS,K5,P,C,CA\n";
+                return "";
+            };
+            auto fix = [&](const std::string& id, double, double, double& la, double& lo) { for (const Fx& f : fixes) if (id == f.id) { la = f.lat; lo = f.lon; return true; } return false; };
+            const auto pr = buildProcedures(p, cifp, fix);
+            auto ids = [](const MapState::Procedure& q) { std::string r; for (const auto& x : q.pts) if (!x.ident.empty()) r += (r.empty() ? "" : " ") + x.ident; return r; };   // (the named points)
+            if (pr.size() != 3) { std::printf("FAIL: procedures: %d lines\n", (int)pr.size()); ++failures; }
+            else {
+                if (ids(pr[0]) != "RW27 ZEGEN SBN GIJ" || pr[0].name != "SBN2 RW27") { std::printf("FAIL: the SID: %s (%s)\n", ids(pr[0]).c_str(), pr[0].name.c_str()); ++failures; }
+                if (ids(pr[1]) != "OBK WATSN FYTTE VEECK") { std::printf("FAIL: the STAR: %s\n", ids(pr[1]).c_str()); ++failures; }
+                if (ids(pr[2]) != "DEGEE KURKK RW28C" || pr[2].name != "ILS 28C") { std::printf("FAIL: the approach: %s (%s)\n", ids(pr[2]).c_str(), pr[2].name.c_str()); ++failures; }
+                // the take-off on 27: the threshold, the runway's far end (09's threshold), 4 nm on west (VA 270 to 1500 ft), then ZEGEN
+                if (pr[0].pts.size() < 4 || !pr[0].pts[1].ident.empty() || !pr[0].pts[2].ident.empty() || std::fabs(pr[0].pts[1].lon + 86.33333) > 1e-4
+                    || std::fabs(pr[0].pts[2].lon - (-86.33333 - 4.0 / (60.0 * std::cos(41.70317 * 3.14159265 / 180)))) > 0.003 || std::fabs(pr[0].pts[2].lat - 41.70317) > 0.002)
+                    { std::printf("FAIL: the SID's take-off along the runway (%zu points, %.4f %.4f)\n", pr[0].pts.size(), pr[0].pts.size() > 2 ? pr[0].pts[2].lat : 0, pr[0].pts.size() > 2 ? pr[0].pts[2].lon : 0); ++failures; }
+                if (oppositeRunway("10R") != "28L" || oppositeRunway("36") != "18" || oppositeRunway("09C") != "27C" || oppositeRunway("27") != "09") { std::printf("FAIL: the runways' other ends\n"); ++failures; }
+                if (std::fabs(pr[0].pts[0].lat - (41 + 42 / 60.0 + 11.40 / 3600)) > 1e-6 || std::fabs(pr[0].pts[0].lon + (86 + 18 / 60.0 + 12.90 / 3600)) > 1e-6) { std::printf("FAIL: the runway's threshold from its RWY record\n"); ++failures; }
+            }
+            g_testPlan = p; g_testProcs = pr;   // (pictured on the map with the map tests, below)
+        }
+        {   // the procedures changed in flight (ATC gives another runway or STAR, 2026-11-28): the choices from the CIFP, the plan changed,
+            // the map's route spliced from the new SID to where the route goes on and into the new STAR; SimBrief's back with Reset
+            struct Fx { const char* id; double lat, lon; };
+            static const Fx fixes[] = {{"KSBN", 41.7087, -86.3173}, {"KORD", 41.9786, -87.9048}, {"SBN", 41.62, -86.36}, {"ZEGEN", 41.74, -86.52}, {"GIJ", 41.7685, -86.3186},
+                {"PMM", 42.4644, -86.1059}, {"OBK", 42.2206, -87.952}, {"WATSN", 42.05, -87.7}, {"VEECK", 42.03, -87.48}, {"FYTTE", 42.1, -87.6}, {"DEGEE", 41.9893, -87.602},
+                {"KURKK", 41.9876, -87.713}, {"ROWLS", 41.9866, -87.772}, {"PAITN", 42.02, -88.40}, {"SPRTN", 41.99, -88.20}, {"BUNNY", 41.98, -88.06}};
+            const std::string sbn = "RWY:RW27,      ,      ,00799, ,ISBN,1,   ;N41421140,W086181290,0000;\nRWY:RW09,      ,      ,00799, ,     , ,   ;N41421140,W086200000,0000;\n"
+                "SID:010,1,SBN2,RW09,,,,,VA\nSID:015,1,SBN2,RW09,ROWLS,K5,P,C,TF\nSID:010,1,SBN2,RW27, , , , , , , ,VA, , , , , , , , ,2700, , ,01500\nSID:020,1,SBN2,RW27,ZEGEN,K5,P,C,TF\nSID:030,2,SBN2,ALL,SBN,K5,D,,TF\nSID:040,3,SBN2,GIJ,GIJ,K5,D,,TF\nSID:050,3,SBN2,PMM,PMM,K5,D,,TF\n"
+                "SID:010,1,ZEGN1,RW27,ZEGEN,K5,P,C,TF\nSID:020,2,ZEGN1,ALL,GIJ,K5,D,,TF\n";
+            const std::string ord = "RWY:RW28C,      ,      ,00668, ,IORD,1,   ;N41591350,W087515750,0000;\nRWY:RW10L,      ,      ,00668, ,IOHQ,1,   ;N41590000,W087560000,0000;\n"
+                "STAR:010,4,WATSN4,OBK,OBK,K5,D,,IF\nSTAR:020,4,WATSN4,OBK,WATSN,K5,P,C,TF\nSTAR:030,5,WATSN4,ALL,FYTTE,K5,P,C,TF\nSTAR:040,6,WATSN4,RW28C,VEECK,K5,P,C,TF\n"
+                "STAR:010,5,PAITN2,ALL,PAITN,K5,P,C,IF\nSTAR:020,6,PAITN2,RW10L,SPRTN,K5,P,C,TF\n"
+                "APPCH:005,A,R28C,VEECK,VEECK,K5,P,C,IF\nAPPCH:006,R,R28C,,KURKK,K5,P,C,IF\nAPPCH:007,R,R28C,,RW28C,K5,P,G,TF\nAPPCH:010,A,I28C,VEECK,VEECK,K5,P,C,IF\nAPPCH:020,I,I28C,,DEGEE,K5,P,C,IF\nAPPCH:030,I,I28C,,KURKK,K5,P,C,TF\nAPPCH:040,I,I28C,,RW28C,K5,P,G,TF\nAPPCH:050,I,I28C,,ROWLS,K5,P,C,CA\n"
+                "APPCH:010,I,I10L,,BUNNY,K5,P,C,IF\nAPPCH:020,I,I10L,,RW10L,K5,P,G,TF\n";
+            auto cifp = [&](const std::string& icao) -> std::string { return icao == "KSBN" ? sbn : icao == "KORD" ? ord : std::string(); };
+            auto fix = [&](const std::string& id, double, double, double& la, double& lo) { for (const Fx& f : fixes) if (id == f.id) { la = f.lat; lo = f.lon; return true; } return false; };
+            const AirportProcs dep = readAirportProcs("KSBN", sbn), arr = readAirportProcs("KORD", ord);
+            auto names = [](const std::vector<std::string>& v) { std::string r; for (const auto& x : v) r += (r.empty() ? "" : ",") + x; return r; };
+            if (names(dep.runways) != "09,27" || dep.sids.size() != 2 || dep.sids[0].id != "SBN2" || names(dep.sids[0].runways) != "09,27" || names(dep.sids[0].transitions) != "GIJ,PMM" || names(dep.sids[1].runways) != "27")
+                { std::printf("FAIL: KSBN's choices: %s, %d SIDs\n", names(dep.runways).c_str(), (int)dep.sids.size()); ++failures; }
+            if (names(arr.runways) != "10L,28C" || arr.stars.size() != 2 || arr.approaches.size() != 3 || arr.stars[0].id != "PAITN2" || arr.serves(arr.stars[0], "28C") || !arr.serves(arr.stars[0], "10L") || !arr.serves(arr.stars[1], "28C"))
+                { std::printf("FAIL: KORD's choices: %s, %d STARs, %d approaches\n", names(arr.runways).c_str(), (int)arr.stars.size(), (int)arr.approaches.size()); ++failures; }
+            if (approachName("I28C") != "ILS 28C" || approachName("R28CY") != "RNAV 28C Y" || approachName("R28C-Z") != "RNAV 28C Z" || approachName("") != "Auto" || !approachFor("I28C", "28C") || approachFor("I27L", "27") || approachFor("I10L", "28C"))
+                { std::printf("FAIL: approach names (%s %s)\n", approachName("R28CY").c_str(), approachName("R28C-Z").c_str()); ++failures; }
+            FlightPlan p; p.loaded = true; p.origin = "KSBN"; p.originRunway = "27"; p.sid = "SBN2"; p.dest = "KORD"; p.destRunway = "28C"; p.star = "WATSN4";
+            p.ofpOriginRunway = "27"; p.ofpSid = "SBN2"; p.ofpDestRunway = "28C"; p.ofpStar = "WATSN4";
+            const struct { const char* id; int proc; } legs[] = {{"KSBN", 0}, {"ZEGEN", 1}, {"SBN", 1}, {"GIJ", 1}, {"PMM", 0}, {"OBK", 0}, {"WATSN", 2}, {"FYTTE", 2}, {"VEECK", 2}, {"KORD", 0}};
+            for (const auto& lg : legs) for (const Fx& f : fixes) if (!std::strcmp(f.id, lg.id)) { FlightPlan::Leg l; l.ident = lg.id; l.lat = f.lat; l.lon = f.lon; l.proc = lg.proc; p.legs.push_back(l); }
+            auto route = [&](const FlightPlan& q) { MapState m; routeWithProcedures(q, buildProcedures(q, cifp, fix), m); std::string r; for (const auto& x : m.route) if (!x.ident.empty()) r += (r.empty() ? "" : " ") + x.ident; return r; };
+            const std::string asPlanned = route(p);
+            if (p.proceduresChanged() || asPlanned != "KSBN RW27 ZEGEN SBN GIJ PMM OBK WATSN FYTTE VEECK KORD") { std::printf("FAIL: SimBrief's route kept: %s\n", asPlanned.c_str()); ++failures; }
+            FlightPlan q = p;
+            applyProcEdit(q, Actions::PE_DEP_RWY, "09", dep, arr);   // (SBN2 serves 09 too: kept)
+            if (q.sid != "SBN2" || !q.proceduresChanged() || route(q) != "KSBN RW09 ROWLS SBN GIJ PMM OBK WATSN FYTTE VEECK DEGEE KURKK RW28C KORD") { std::printf("FAIL: runway 09: %s / %s\n", q.sid.c_str(), route(q).c_str()); ++failures; }
+            applyProcEdit(q, Actions::PE_SID_TRANS, "PMM", dep, arr);   // (the SID ends at PMM, where the route goes on: once)
+            if (route(q) != "KSBN RW09 ROWLS SBN PMM OBK WATSN FYTTE VEECK DEGEE KURKK RW28C KORD") { std::printf("FAIL: the PMM transition: %s\n", route(q).c_str()); ++failures; }
+            applyProcEdit(q, Actions::PE_ARR_RWY, "10L", dep, arr);   // (WATSN4 is not for 10L: no STAR until one is chosen)
+            if (!q.star.empty() || route(q) != "KSBN RW09 ROWLS SBN PMM OBK BUNNY RW10L KORD") { std::printf("FAIL: runway 10L: %s / %s\n", q.star.c_str(), route(q).c_str()); ++failures; }
+            applyProcEdit(q, Actions::PE_STAR, "PAITN2", dep, arr);
+            if (route(q) != "KSBN RW09 ROWLS SBN PMM OBK PAITN SPRTN BUNNY RW10L KORD") { std::printf("FAIL: PAITN2: %s\n", route(q).c_str()); ++failures; }
+            {   // the arrival runway back to 28C with the RNAV chosen
+                FlightPlan r = p; applyProcEdit(r, Actions::PE_APPROACH, "R28C", dep, arr);
+                const auto pr = buildProcedures(r, cifp, fix);
+                if (pr.size() != 3 || pr[2].name != "RNAV 28C" || route(r) != "KSBN RW27 ZEGEN SBN GIJ PMM OBK WATSN FYTTE VEECK KURKK RW28C KORD") { std::printf("FAIL: the RNAV 28C chosen: %s\n", route(r).c_str()); ++failures; }
+            }
+            {   // a diversion in flight (SimBrief's new plan): direct from the aircraft to the STAR's first leg, no SID; to the airport without a STAR
+                FlightPlan d = p; divertFrom(d, true, 42.3, -86.4);
+                if (!d.sid.empty() || d.legs.size() != 5 || d.legs[0].ident != "PPOS" || d.legs[1].ident != "WATSN" || d.legs[1].legNm.empty() || route(d) != "PPOS WATSN FYTTE VEECK KORD")
+                    { std::printf("FAIL: diverted direct to the STAR: %s (%d legs)\n", route(d).c_str(), (int)d.legs.size()); ++failures; }
+                FlightPlan n = p; for (auto& l : n.legs) l.proc = 0; n.star.clear(); n.ofpStar.clear(); divertFrom(n, true, 42.3, -86.4);
+                if (n.legs.size() != 2 || n.legs[1].ident != "KORD") { std::printf("FAIL: diverted direct to the airport (%d legs)\n", (int)n.legs.size()); ++failures; }
+                // to the alternate: direct, its runway SimBrief's, its STAR chosen then (and the map's route through it)
+                FlightPlan a = p; a.alternate = "KORD"; a.alternateName = "Chicago O'Hare Intl"; a.alternateRunway = "10L"; a.alternateLat = 41.9786; a.alternateLon = -87.9048;
+                a.dest = "KMKE"; a.destRunway = "19R"; a.ofpDestRunway = "19R"; a.star = "GOPAC4"; a.ofpStar = "GOPAC4";
+                if (!divertToAlternate(a, true, 41.8, -86.9) || a.dest != "KORD" || a.destRunway != "10L" || !a.star.empty() || !a.alternate.empty() || a.legs.size() != 2 || a.proceduresChanged() || route(a) != "PPOS KORD" || a.distanceNm.empty())
+                    { std::printf("FAIL: diverted to the alternate: %s %s %s (%d legs)\n", a.dest.c_str(), a.destRunway.c_str(), route(a).c_str(), (int)a.legs.size()); ++failures; }
+                applyProcEdit(a, Actions::PE_STAR, "PAITN2", dep, arr);
+                if (route(a) != "PPOS PAITN SPRTN BUNNY RW10L KORD") { std::printf("FAIL: the alternate's STAR: %s\n", route(a).c_str()); ++failures; }
+                FlightPlan none = p; if (divertToAlternate(none, true, 41.8, -86.9)) { std::printf("FAIL: no alternate, no diversion to it\n"); ++failures; }
+            }
+            applyProcEdit(q, Actions::PE_RESET, "", dep, arr);
+            if (q.proceduresChanged() || q.originRunway != "27" || q.star != "WATSN4" || route(q) != asPlanned) { std::printf("FAIL: back to SimBrief's: %s\n", route(q).c_str()); ++failures; }
+        }
+        {   // the logbook: a flight found by itself (block out, takeoff, a landing, block in), saved and read back; the Timers page
+            logbookFromText(std::string()); const auto keepInst = settings().installed; settings().installed.push_back("timers"); settings().installed.push_back("logbook");
+            auto run = [&](SimState u, float secs) { for (float tt = 0; tt < secs; tt += 0.25f) { u.map.utc += 0; io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.25f; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); } };
+            SimState u = t; u.map.havePos = true; u.map.lat = 41.7; u.map.lon = -86.3; u.plan.loaded = true; u.plan.origin = "KSBN"; u.plan.dest = "KDTW"; u.plan.cruise = "FL340"; u.plan.callsign = "AAV12";
+            { FlightPlan::Leg d; d.lat = 42.21; d.lon = -83.35; u.plan.legs.push_back(d); } u.map.utc = 1763640000; u.acfIcao = "A20N"; u.fuelKg = 6000;
+            u.ground.enginesRunning = true; u.map.onGround = true; u.map.gsKt = 12; run(u, 3);
+            u.map.utc += 600; u.map.onGround = false; u.map.gsKt = 160; u.map.vsFpm = 1800; run(u, 4);
+            // a landing as the host records it (an approach to KXPT's runway 27, a 3-degree path, 150 fpm, 1.15 G): judged and kept
+            auto kxpt = std::make_shared<AptGeo>();
+            parseAirport("1 774 0 0 KXPT Test\n100 45.72 1 0 0.25 1 2 1 09 41.70000000 -86.33500000 0 0 3 0 0 0 27 41.70000000 -86.30500000 0 0 3 0 0 0\n", *kxpt);
+            const double cosK = std::cos(41.7 * 3.14159265 / 180), lonPerM = 1.0 / (cosK * 111320.0);
+            auto approach = [&](float tdzM, float rate, float g, const std::string& icao, float mtow, const std::function<void(ApproachSample&, float)>& tweak) {
+                LandingCapture c; c.icao = icao; c.mtowKg = mtow; c.fieldFt = 774;
+                const double thrLon = -86.305, aimM = 300.0;
+                for (double d = 9.0 * 1852; d > tdzM - aimM; d -= 0.2 * 140 * 0.5144) {   // (140 kt, a sample every 0.2 s)
+                    ApproachSample s; const double distAim = d;   // ahead of the aim point (east of it)
+                    float h = (float)(std::max(0.0, distAim) * std::tan(3.0 * 3.14159265 / 180) / 0.3048);
+                    if (h < 40) h = std::max(0.0f, h * 0.6f);   // (a flare)
+                    s.mslFt = 774 + h; s.aglFt = h; s.ias = 138; s.gs = 140; s.vs = -740; s.hdg = 270; s.trk = 270; s.gear = 1; s.flaps = 1;
+                    s.lat = 41.70; s.lon = thrLon - (aimM - distAim) * lonPerM;
+                    tweak(s, h);
+                    c.app.push_back(s);
+                }
+                c.vsFpm = -rate; c.gMax = g; c.hdg = 270; c.trk = 270; c.ias = 132; c.gs = 134; c.lat = 41.70; c.lon = thrLon - tdzM * lonPerM;
+                return c;
+            };
+            const std::vector<std::shared_ptr<const AptGeo>> airports{kxpt};
+            const LandingCapture good = approach(450, 150, 1.15f, "A20N", 79000, [](ApproachSample&, float) {});
+            const LandingReport gr = analyzeLanding(good, airports);
+            if (gr.runway != "27" || std::fabs(gr.tdzM - 450) > 15 || std::fabs(gr.centerlineM) > 1 || gr.stable1000 != 1 || gr.stable500 != 1 || gr.grade != 'A' || gr.appScore != 100 || gr.appGrade != 'A' || gr.hard || gr.verdict != "Smooth" || gr.hardG != 2.6f)
+                { std::printf("FAIL: a good landing: rwy %s tdz %.0f cl %.1f gates %d %d grade %c %d %s (%zu issues: %s)\n", gr.runway.c_str(), gr.tdzM, gr.centerlineM, gr.stable1000, gr.stable500, gr.grade, gr.score, gr.verdict.c_str(), gr.issues.size(), gr.issues.empty() ? "" : gr.issues[0].c_str()); ++failures; }
+            // unstable: 25 kt fast from 700 down to 300 ft, sinking 1300 fpm for 5 s around 650 ft
+            const LandingReport ur = analyzeLanding(approach(450, 150, 1.15f, "A20N", 79000, [](ApproachSample& s, float h) { if (h < 700 && h > 300) s.ias = 163; if (h < 700 && h > 600) s.vs = -1300; }), airports);
+            bool fastSaid = false, sinkSaid = false;
+            for (const auto& i : ur.appIssues) { fastSaid |= i.rfind("Fast", 0) == 0; sinkSaid |= i.rfind("Sink", 0) == 0; }
+            // (the approach scored on its own: the touchdown's score is the same as the stable one's)
+            if (ur.stable500 != 0 || !fastSaid || !sinkSaid || ur.appScore >= 60 || ur.score != gr.score) { std::printf("FAIL: an unstable approach (gate %d, fast %d, sink %d, approach %d, landing %d)\n", ur.stable500, (int)fastSaid, (int)sinkSaid, ur.appScore, ur.score); ++failures; }
+            // calibrated by type: 1.8 G is hard in a 747 (1.7 G limit), not in an A320 (2.6 G); 700 fpm is hard in both
+            const LandingReport b744 = analyzeLanding(approach(450, 300, 1.8f, "B744", 396000, [](ApproachSample&, float) {}), airports);
+            const LandingReport a320 = analyzeLanding(approach(450, 300, 1.8f, "A320", 78000, [](ApproachSample&, float) {}), airports);
+            const LandingReport slam = analyzeLanding(approach(450, 700, 1.3f, "A320", 78000, [](ApproachSample&, float) {}), airports);
+            if (!b744.hard || b744.verdict != "Hard" || a320.hard || a320.verdict == "Hard" || !slam.hard || b744.score >= a320.score)
+                { std::printf("FAIL: limits by type (747 %d %s, A320 %d %s, 700 fpm %d)\n", (int)b744.hard, b744.verdict.c_str(), (int)a320.hard, a320.verdict.c_str(), (int)slam.hard); ++failures; }
+            {   // the classes, the rate and the G together (A320: 600 fpm, 2.6 G)
+                auto cls = [&](float fpm, float g) { return analyzeLanding(approach(450, fpm, g, "A320", 78000, [](ApproachSample&, float) {}), airports).verdict; };
+                const std::string c1 = cls(120, 1.1f), c2 = cls(300, 1.3f), c3 = cls(450, 1.6f), c4 = cls(640, 1.4f), c5 = cls(950, 1.6f), c6 = cls(200, 3.6f), c7 = cls(330, 1.9f);
+                if (c1 != "Smooth" || c2 != "Average" || c3 != "Firm" || c4 != "Hard" || c5 != "Critical" || c6 != "Critical" || c7 != "Firm")
+                    { std::printf("FAIL: the landing classes: %s %s %s %s %s %s %s\n", c1.c_str(), c2.c_str(), c3.c_str(), c4.c_str(), c5.c_str(), c6.c_str(), c7.c_str()); ++failures; }
+            }
+            { const LandingLimits l1 = landingLimits("B738", 79000), l2 = landingLimits("C172", 1110), l3 = landingLimits("ZZZZ", 250000);
+              if (l1.hardG != 2.1f || !l1.published || l2.hardFpm != 500 || l2.published || l3.hardG != 1.7f) { std::printf("FAIL: the types' limits\n"); ++failures; } }
+            // off the runway's layouts: no runway, the score from the rest; long and off the centreline: said
+            const LandingReport nr = analyzeLanding(good, {});
+            if (!nr.runway.empty() || nr.tdzM >= 0 || nr.grade == '-') { std::printf("FAIL: a landing with no runway known\n"); ++failures; }
+            LandingCapture lng = approach(1200, 200, 1.2f, "A20N", 79000, [](ApproachSample&, float) {}); lng.lat += 12.0 / 111320.0;   // (north: right of the centreline, landing west)
+            const LandingReport lr = analyzeLanding(lng, airports);
+            bool longSaid = false; for (const auto& i : lr.issues) longSaid |= i.rfind("Long", 0) == 0;
+            if (!longSaid || std::fabs(lr.centerlineM - 12) > 1.5f) { std::printf("FAIL: long and right of the centreline (%.1f m)\n", lr.centerlineM); ++failures; }
+            u.map.airports = airports; u.landing = good; u.landing.seq = t.landing.seq + 1; run(u, 1);
+            openApp(APP_TIMERS); u.map.utc += 3000; u.map.vsFpm = -180; u.map.altFt = 34000; shot(u, APP_TIMERS, "timers");
+            u.map.utc += 1200; u.map.onGround = true; u.map.gsKt = 130; u.fuelKg = 3400; run(u, 3);
+            shot(u, APP_LOGBOOK, "logbook_live");
+            u.map.utc += 420; u.map.gsKt = 0; u.ground.enginesRunning = false; run(u, 6);
+            const std::string lt = logbookToText();
+            if (lt.find("flight\t") != 0 || lt.find("A20N") == std::string::npos || lt.find("\t-150\t2600\t") == std::string::npos || lt.find("\nlanding\t27\tSmooth\t") == std::string::npos) { std::printf("FAIL: the logbook's flight: %s\n", lt.substr(0, 300).c_str()); ++failures; }
+            if (!takeLogbookChanged()) { std::printf("FAIL: a logged flight is saved\n"); ++failures; }
+            logbookFromText(lt + lt); if (logbookToText() != lt + lt) { std::printf("FAIL: the logbook read back\n"); ++failures; }
+            shot(u, APP_LOGBOOK, "logbook");
+            {   // the landing in full (Details on the flight's row)
+                bool opened = false;
+                for (float yy = 260; yy < 380 && !opened; yy += 4) {
+                    for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(662, yy); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                        ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); }
+                    opened = logbookDetailOpen();
+                }
+                if (!opened) { std::printf("FAIL: the landing's Details\n"); ++failures; }
+                shot(u, APP_LOGBOOK, "logbook_landing");
+                // a hard one after an unstable approach, as the last landing (Details on the This Flight card)
+                for (int k = 0; k < 4; ++k) { io.AddMousePosEvent(734, 105); io.AddMouseButtonEvent(0, k == 1 || k == 2); ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); }
+                LandingCapture hardC = approach(1020, 690, 1.95f, "A20N", 79000, [](ApproachSample& s, float h) { if (h < 700 && h > 300) s.ias = 163; if (h < 700 && h > 600) s.vs = -1300; });
+                hardC.lat += 7.0 / 111320.0; hardC.bounces = 1; hardC.hdg = 274;
+                u.landing = hardC; u.landing.seq = t.landing.seq + 50; run(u, 1);
+                for (int k = 0; k < 4; ++k) { io.AddMousePosEvent(730, 138); io.AddMouseButtonEvent(0, k == 1 || k == 2); ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); }
+                if (!logbookDetailOpen()) { std::printf("FAIL: the last landing's Details\n"); ++failures; }
+                shot(u, APP_LOGBOOK, "logbook_landing_hard");
+                for (int k = 0; k < 4; ++k) { io.AddMousePosEvent(734, 105); io.AddMouseButtonEvent(0, k == 1 || k == 2); ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); }
+            }
+            logbookFromText(std::string()); settings().installed = keepInst;
+        }
+        {   // each game, opened from its card (nothing drawn over the board)
+            auto tp = [&](float x, float y) { for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1);
+                ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); } };
+            tp(100, 200); shot(t, APP_GAMES, "games_2048");
+            tp(60, 100); tp(300, 200); tp(200, 300); shot(t, APP_GAMES, "games_ttt");
+            tp(60, 100);
+            {   // the arcade games: each from its card, played a little (keys held and pressed), its page
+                static const float cx[6] = {500, 690, 100, 300, 500, 690}, cy[6] = {200, 200, 380, 380, 380, 380};
+                static const char* nm[6] = {"games_contrail", "games_taxirush", "games_skypatrol", "games_hangarclimb", "games_cockpit21", "games_cargoload"};
+                for (int g = 0; g < 6; ++g) {
+                    tp(cx[g], cy[g]);
+                    tp(200, 250);   // (the field pressed: it has the keys)
+                    if (!gameWantsKeys()) { std::printf("FAIL: %s's field takes the keys when pressed\n", nm[g]); ++failures; }
+                    gameKeyEvent(g == 0 ? 3 : 2, true); gameKeyEvent(g == 0 ? 3 : 2, false);
+                    gameKeyEvent(1, true);
+                    for (int k = 0; k < 40; ++k) { if (k % 9 == 0) { gameKeyEvent(4, true); } if (k % 9 == 4) gameKeyEvent(4, false);
+                        io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); io.AddMouseButtonEvent(0, false); ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); }
+                    gameKeyEvent(1, false); gameKeyEvent(4, false);
+                    if (g == 5) {   // Cargo Load: a container dragged from the first slot into the hold
+                        const int before = xpt::arcade::score(5);
+                        auto fr2 = [&](float x, float y, bool d) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d); ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); };
+                        fr2(433, 202, false); fr2(433, 202, true);
+                        for (int k = 1; k <= 12; ++k) fr2(433 + (169 - 433) * k / 12.0f, 202 + (290 - 202) * k / 12.0f, true);
+                        fr2(169, 290, false); fr2(-1000, -1000, false);
+                        if (xpt::arcade::score(5) <= before) { std::printf("FAIL: Cargo Load: a container dragged into the hold\n"); ++failures; }
+                    }
+                    shot(t, APP_GAMES, nm[g]);
+                    tp(60, 100);
+                }
+            }
+        }
+        {   // the pad with one pointer (a mouse, a finger, a paired device's): a direction tapped keeps going, tapped again it stops; Sky Patrol fires by itself
+            auto fr = [&](float x, float y, bool d) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d); ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); };
+            auto tapAt = [&](float x, float y) { fr(x, y, false); fr(x, y, true); fr(x, y, false); fr(-1000, -1000, false); };
+            auto run = [&](int n) { for (int k = 0; k < n; ++k) fr(-1000, -1000, false); };
+            auto at = []() { return xpt::arcade::playerX(xpt::arcade::SKY_PATROL); };
+            openApp(APP_GAMES); run(4);
+            tapAt(100, 380); run(3);                                     // Sky Patrol's card
+            if (!arcadeOnScreen()) { std::printf("FAIL: (test) Sky Patrol is open\n"); ++failures; }
+            tapAt(754, 414); run(6);                                     // Fire: the game begins
+            tapAt(576, 396); run(1);                                     // Left tapped once: it keeps flying left
+            const float l0 = at(); run(12);
+            const float l1 = at(); run(12);
+            const float l2 = at();
+            if (!(l1 < l0 - 1) || !(l2 < l1 - 1 || l2 <= 12)) { std::printf("FAIL: a direction tapped on the pad keeps going (%g, %g, %g)\n", l0, l1, l2); ++failures; }
+            {   // (pictured as it stands: the arrow that keeps going is lit)
+                std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_games_pad_latched.png");
+            }
+            tapAt(576, 396);                                             // Left again: it stops
+            const float s0 = at(); run(12);
+            if (std::fabs(at() - s0) > 0.01f) { std::printf("FAIL: the direction tapped again stops\n"); ++failures; }
+            tapAt(664, 396); run(1);                                     // Right: the other way; and at the games' eased pace
+            const float r0 = at(); run(10);
+            const float moved = at() - r0;                               // (Sky Patrol's ship was written to cross 150 units a second: 10 frames at 30 a second would be 50)
+            if (!(moved > 5 && moved < 38)) { std::printf("FAIL: the games run at their eased pace (%g in a third of a second)\n", moved); ++failures; }
+            tapAt(664, 396); run(2);
+            tapAt(60, 100); run(2);                                      // All Games
+            openApp(APP_HOME);
+        }
+        { SimState nv = t;
+          nv.navHits = {{4, "GIJ", "GIPPER VORTAC", 41.77, -86.32, 11580}, {2, "SB", "SOUTH BEND NDB", 41.6, -86.2, 356}, {512, "SBNAP", "SBNAP", 41.5, -86.4, 0}};
+          shot(nv, APP_NAVSEARCH, "navsearch"); }
+        shot(t, APP_VATSIMHUB, "vatsimhub");
+        {   // EFB-XP: the Flight Dispatch card and the Clock, side by side at the top of the home screen
+            const Settings keep2 = settings();
+            settings().order = {kWidget0 + W_FLIGHT, -1, -1, -1, kWidget0 + W_CLOCK, -1, -1};
+            SimState dw = t; dw.map.utc = 1795012080; dw.zuluSec = 14 * 3600 + 28 * 60;
+            dw.plan.loaded = true; dw.plan.origin = "LGAV"; dw.plan.dest = "LCLK"; dw.plan.callsign = "OCT702"; dw.plan.aircraft = "A333";
+            layoutHome();
+            shot(dw, APP_HOME, "home_dispatch");
+            {   // EFB-XP: Take-off Perf, Landing Perf, Weight & Balance, on a ToLiss with a plan made with Runway Analysis
+                settings().installed = {"takeoffperf", "landingperf", "wb"};
+                SimState pw = dw; pw.ground.toliss = true; FlightPlan& p = pw.plan;
+                p.units = "kg"; p.originRunway = "03R"; p.destRunway = "11"; p.oew = "42600"; p.paxCount = "174"; p.paxWeight = "13920"; p.bagWeight = "2900"; p.freight = "1100"; p.payload = "17920";
+                p.blockFuel = "9100"; p.tripFuel = "6400"; p.zfw = "60520"; p.maxZfw = "64300"; p.tow = "69100"; p.maxTow = "73500"; p.ldw = "62700"; p.maxLdw = "64500";
+                p.haveTakeoffPerf = true; p.toRunway = "03R"; p.toFlaps = "2"; p.toThrust = "FLEX"; p.toFlex = "58"; p.toV1 = "139"; p.toVr = "141"; p.toV2 = "145"; p.toMaxTemp = "63"; p.toWeight = "69100";
+                p.haveLandingPerf = true; p.ldgRunway = "11"; p.ldgFlaps = "FULL"; p.ldgBrake = "MAX MAN"; p.ldgVrefDry = "133"; p.ldgDistDry = "4710"; p.ldgVrefWet = "133"; p.ldgDistWet = "5890"; p.ldgWeight = "62700";
+                shot(pw, APP_TAKEOFF, "takeoffperf"); shot(pw, APP_LANDING, "landingperf"); shot(pw, APP_WB, "weightbalance");
+                SimState nt = pw; nt.ground.toliss = false; shot(nt, APP_TAKEOFF, "takeoffperf_not_toliss");
+                SimState np = pw; np.plan.haveTakeoffPerf = false; shot(np, APP_TAKEOFF, "takeoffperf_no_analysis");
+            }
+            settings() = keep2; layoutHome();
+        }
+        {
+            const Settings keep = settings();
+            settings().installed = {"datis", "games", "spotify", "youtube", "nattrak"};
+            settings().folders = {{"Ops", {APP_NOTES, APP_DOCUMENTS, APP_CHECKLISTS}}};
+            settings().order = {kWidget0 + W_WEATHER, -1, kWidget0 + W_FLIGHT, -1, -1, -1, kWidget0 + W_FPS, -1, -1, -1, -1, -1, -1, kFolder0};
+            SimState hw = t; hw.fps = 47; hw.media.supported = true; hw.media.active = true; hw.media.title = "Night Flight"; hw.media.artist = "The Cruise"; hw.media.playing = true;
+            layoutHome();
+            if (settings().homePages < 2) { std::printf("FAIL: widgets push the icons onto a second page (%d)\n", settings().homePages); ++failures; }
+            shot(hw, APP_HOME, "home_widgets");
+            {   // a tap on the folder opens it; a tap beside it closes it; a swipe shows the next page
+                auto fr = [&](float x, float y, bool down) {
+                    io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, down);
+                    ImGui::NewFrame(); Actions act; build(fonts, hw, 800, kLogicalH, act); ImGui::Render(); };
+                fr(712, 175, false); fr(712, 175, true); fr(712, 175, false);
+                shot(hw, APP_HOME, "home_folder");
+                // its name: tapped, typed into
+                for (int k = 0; k < 3; ++k) fr(400, 178, k == 1);
+                if (!tabletTyping()) { std::printf("FAIL: a folder's name can be tapped to rename it\n"); ++failures; }
+                else { tabletKey(8, false); tabletKey(8, false); tabletKey(8, false); for (char c : std::string("Docs")) tabletKey(c, true); }
+                fr(-1000, -1000, false);
+                if (settings().folders.empty() || settings().folders[0].name != "Docs") { std::printf("FAIL: the folder renamed (%s)\n", settings().folders.empty() ? "-" : settings().folders[0].name.c_str()); ++failures; }
+                {   // an app dragged out of the open folder lands on the page; the folder dragged to the bin goes, its apps onto the page
+                    fr(712, 175, false); fr(712, 175, true); fr(712, 175, false);   // open it again
+                    for (int k = 0; k < 8; ++k) fr(-1000, -1000, false);
+                    const int app = settings().folders[0].apps[0];
+                    fr(250, 248, false); fr(250, 248, true);
+                    for (int k = 1; k <= 12; ++k) fr(250 + k * 30.0f, 248 + k * 2.0f, true);
+                    fr(610, 272, true); fr(610, 272, false); fr(-1000, -1000, false);
+                    const bool out = std::find(settings().order.begin(), settings().order.end(), app) != settings().order.end();
+                    if (settings().folders[0].apps.size() != 2 || !out) { std::printf("FAIL: an app dragged out of a folder (%zu left, placed %d)\n", settings().folders[0].apps.size(), out ? 1 : 0); ++failures; }
+                    const std::vector<int> rest = settings().folders[0].apps;
+                    fr(712, 175, false); fr(712, 175, true);
+                    for (int k = 1; k <= 14; ++k) fr(712 - k * 47.0f, 175 + k * 20.0f, true);
+                    fr(56, 455, true); fr(56, 455, true); fr(56, 455, false); fr(-1000, -1000, false);
+                    bool placed = true;
+                    for (int a2 : rest) placed = placed && std::find(settings().order.begin(), settings().order.end(), a2) != settings().order.end();
+                    if (!settings().folders.empty() || !placed) { std::printf("FAIL: a folder in the bin unpacks onto the page (%zu folders, placed %d)\n", settings().folders.size(), placed ? 1 : 0); ++failures; }
+                    settings().folders = {{"Docs", rest}};
+                    for (int& x : settings().order) if (std::find(rest.begin(), rest.end(), x) != rest.end()) x = -1;
+                    layoutHome();
+                    fr(752, 452, false); fr(752, 452, true); fr(752, 452, false);   // Done
+                }
+                fr(40, 100, false); fr(40, 100, true); fr(40, 100, false);
+                fr(600, 300, false); fr(600, 300, true);
+                for (int k = 1; k <= 10; ++k) fr(600 - k * 40.0f, 300, true);
+                fr(200, 300, false);
+                shot(hw, APP_HOME, "home_page2");
+                for (int k = 0; k <= 10; ++k) fr(200 + k * 40.0f, 300, k < 10);   // and back
+            }
+            {   // the folders and widgets round-trip
+                const std::string txt = settingsToText();
+                const Settings before = settings();
+                settings() = Settings(); settingsFromText(txt);
+                if (settings().folders.size() != 1 || settings().folders[0].name != "Docs" || settings().folders[0].apps.size() != before.folders[0].apps.size() || settings().order != before.order || settings().homePages != before.homePages)
+                    { std::printf("FAIL: folders and widgets round trip\n"); ++failures; }
+            }
+            settings().order.push_back(kWidget0 + W_MEDIA);
+            layoutHome();
+            shot(hw, APP_HOME, "home_widgets2");
+            {   // the favorites bar: seven places; Frame Rate takes one, Volanta's overlay all seven
+                settings().favoriteSlots = 7;
+                settings().favorites = {APP_MAP, APP_AIRPORTS, kWidget0 + W_FPS, APP_ROUTES, APP_GROUND, APP_CHECKLISTS, APP_NOTES};
+                layoutHome();
+                const auto& fv = settings().favorites;
+                if (fv.size() != 7 || std::find(fv.begin(), fv.end(), kWidget0 + W_FPS) == fv.end()) { std::printf("FAIL: Frame Rate in a 7-place favorites bar (%zu)\n", fv.size()); ++failures; }
+                for (int x : settings().order) if (x == kWidget0 + W_FPS) { std::printf("FAIL: Frame Rate both in the bar and on a page\n"); ++failures; }
+                shot(hw, APP_HOME, "home_dock_fps");
+                // Volanta (its app and its overlay) and IVAO's Webeye: taken out; saved anywhere on the home screen, they are dropped
+                settings().favorites = {kWidget0 + W_VOLANTA, APP_LIVEMAP, APP_IVAO, APP_MAP};
+                settings().order.push_back(APP_LIVEMAP); settings().order.push_back(APP_IVAO); settings().order.push_back(kWidget0 + W_VOLANTA);
+                layoutHome();
+                if (settings().favorites != std::vector<int>{APP_MAP}) { std::printf("FAIL: the taken-out apps leave the favorites bar (%zu)\n", settings().favorites.size()); ++failures; }
+                for (int x : settings().order) if (x == APP_LIVEMAP || x == APP_IVAO || x == kWidget0 + W_VOLANTA) { std::printf("FAIL: the taken-out apps leave the home pages (%d)\n", x); ++failures; }
+            }
+            {   // Add Widget: at the top of the page, the icons there pushed down (and on), none lost
+                settings() = keep; layoutHome();
+                std::vector<int> before; for (int x : settings().order) if (x >= 0 && x < APP_COUNT) before.push_back(x);
+                const int cap = (int)settings().order.size() / std::max(1, settings().homePages);
+                for (int& x : settings().order) if (x == kWidget0 + W_WEATHER) x = -1;
+                pushInWidget(kWidget0 + W_WEATHER, 0, cap); layoutHome();
+                std::vector<int> after; for (int x : settings().order) if (x >= 0 && x < APP_COUNT) after.push_back(x);
+                if (settings().order[0] != kWidget0 + W_WEATHER) { std::printf("FAIL: Add Widget puts it at the top of the page\n"); ++failures; }
+                std::vector<int> b2 = before, a2 = after; std::sort(b2.begin(), b2.end()); std::sort(a2.begin(), a2.end());
+                if (b2 != a2) { std::printf("FAIL: Add Widget lost or doubled an app (%zu, %zu)\n", before.size(), after.size()); ++failures; }
+                if (!before.empty() && !after.empty() && before.front() != after.front()) { std::printf("FAIL: Add Widget keeps the icons in their order\n"); ++failures; }
+                shot(hw, APP_HOME, "home_widget_pushed");
+            }
+            settings() = keep;
+            layoutHome();
+        }
+        {   // the Map page: a made-up airport (runway, apron with a hole and a curved edge, lines, stands, taxi routes)
+            // the triangulator: a square with a square hole is 8 triangles
+            const std::vector<std::vector<std::pair<double, double>>> sq = {{{0, 0}, {10, 0}, {10, 10}, {0, 10}}, {{3, 3}, {3, 7}, {7, 7}, {7, 3}}};
+            const size_t ntri = triangulate(sq).size() / 3;
+            if (ntri != 8) { std::printf("FAIL: square with a hole: %zu triangles\n", ntri); ++failures; }
+            const std::string rows =
+                "1 774 0 0 KXPT XPTablet Test Field\n"
+                "1302 datum_lat 41.70000000\n1302 datum_lon -86.32000000\n"
+                "100 45.72 1 0 0.25 1 2 1 09 41.70000000 -86.33500000 0 0 3 0 0 0 27 41.70000000 -86.30500000 0 0 3 0 0 0\n"
+                "110 1 0.25 0.00 Apron\n"
+                "111 41.70120000 -86.32600000\n112 41.70120000 -86.31600000 41.70160000 -86.31500000\n111 41.70300000 -86.31400000\n"
+                "111 41.70300000 -86.32600000\n113 41.70200000 -86.32600000\n"
+                "111 41.70220000 -86.32200000\n111 41.70260000 -86.32200000\n111 41.70260000 -86.32000000\n113 41.70220000 -86.32000000\n"
+                "110 1 0.25 0.00 Taxiway A\n"
+                "111 41.70030000 -86.32500000\n111 41.70030000 -86.31700000\n111 41.70120000 -86.31700000\n113 41.70120000 -86.32500000\n"
+                "120 Centreline\n111 41.70075000 -86.32480000 1\n111 41.70075000 -86.31750000 1\n115 41.70150000 -86.31750000\n"
+                "120 Hold\n111 41.70040000 -86.32100000 4\n115 41.70040000 -86.31900000\n"
+                "1201 41.70075000 -86.32480000 both 0 n0\n1201 41.70075000 -86.31750000 both 1 n1\n1202 0 1 twoway taxiway_D A\n"
+                "1300 41.70280000 -86.32400000 180 gate heavy|jets A1\n1301 E airline DAL AAL zzz\n1300 41.70280000 -86.32300000 180 gate jets A2\n1300 41.70280000 -86.31800000 180 gate jets A3\n"
+                "102 H1 41.70190000 -86.32350000 45.00 24.00 24.00 2 0 0 0.25 0\n";
+            AptGeo geo;
+            if (!parseAirport(rows, geo) || geo.icao != "KXPT" || geo.runways.size() != 1 || geo.pavement.empty() || geo.stands.size() != 3 || geo.taxiways.size() != 1) {
+                std::printf("FAIL: the test airport (%s, %zu runways, %zu pavement points, %zu stands)\n", geo.icao.c_str(), geo.runways.size(), geo.pavement.size(), geo.stands.size());
+                ++failures;
+            }
+            SimState mp = t;
+            mp.map.havePos = true; mp.map.lat = 41.7008; mp.map.lon = -86.3222; mp.map.hdgTrue = 92; mp.map.utc = 1795312200;   // 2026-11-23 13:10Z
+            mp.map.haveLocalOffset = true; mp.map.localOffsetS = -5 * 3600;
+            mp.map.airports.push_back(std::make_shared<AptGeo>(geo));
+            mp.map.airportPoints = {{"KXPT", 41.70, -86.32, 1, "", 9000}, {"KSBN", 41.7087, -86.3173, 1, "", 8412}, {"KGSH", 41.5264, -85.7922, 1, "", 5500}, {"KEKM", 41.7194, -86.0003, 1, "", 6500}};
+            settings().mapAirports = true; settings().mapSource = 0; settings().mapLocalTime = true;
+            shot(mp, APP_MAP, "map_airport");
+            {   // the taxi guide: a test field with two parallel runways (10L/28R, 10R/28L), taxiways A and B between, links A1 A2 A3, B3
+                // from the apron across 10R; Gate F4 and F5 on the apron; a painted hold line on B3 south of 10R
+                const double la0 = 41.70, lo0 = -86.32, kxT = std::cos(la0 * 3.14159265 / 180) * 111320.0, kyT = 110540.0;
+                auto P = [&](double x, double y) { char b[64]; std::snprintf(b, sizeof b, "%.8f %.8f", la0 + y / kyT, lo0 + x / kxT); return std::string(b); };
+                std::string r = "1 774 0 0 KTST Taxi Test\n";
+                r += "100 45 1 0 0.25 1 2 1 10L " + P(-1200, 300) + " 0 0 3 0 0 0 28R " + P(1200, 300) + " 0 0 3 0 0 0\n";
+                r += "100 45 1 0 0.25 1 2 1 10R " + P(-1000, -100) + " 0 0 3 0 0 0 28L " + P(1000, -100) + " 0 0 3 0 0 0\n";
+                std::map<std::string, int> N;
+                const std::vector<std::tuple<std::string, double, double>> nodes = {{"AW", -1150, 180}, {"A2", -500, 180}, {"A3", 500, 180}, {"AE", 1150, 180}, {"R1W", -1200, 300}, {"R1a", -1150, 300}, {"R1E", 1200, 300}, {"R1b", 500, 300},
+                    {"BW", -950, 50}, {"B2", -500, 50}, {"B0", 0, 50}, {"B3", 500, 50}, {"BE", 950, 50}, {"AP0", 0, -260}, {"R20", 0, -100}, {"R2W", -1000, -100}, {"R2E", 1000, -100}, {"APW", -300, -260}, {"APE", 300, -260}};
+                for (const auto& n : nodes) { const int id = (int)N.size(); N[std::get<0>(n)] = id; r += "1201 " + P(std::get<1>(n), std::get<2>(n)) + " both " + std::to_string(id) + " " + std::get<0>(n) + "\n"; }
+                auto E = [&](const char* a, const char* b, const char* name, const char* type) { r += "1202 " + std::to_string(N[a]) + " " + std::to_string(N[b]) + " twoway " + type + " " + name + "\n"; };
+                E("AW", "A2", "A", "taxiway_E"); E("A2", "A3", "A", "taxiway_E"); E("A3", "AE", "A", "taxiway_E"); E("AW", "R1a", "A1", "taxiway_E");
+                E("R1W", "R1a", "10L/28R", "runway"); E("R1a", "R1b", "10L/28R", "runway"); E("R1b", "R1E", "10L/28R", "runway"); E("A3", "R1b", "A4", "taxiway_E");
+                E("BW", "B2", "B", "taxiway_E"); E("B2", "B0", "B", "taxiway_E"); E("B0", "B3", "B", "taxiway_E"); E("B3", "BE", "B", "taxiway_E");
+                E("B2", "A2", "A2", "taxiway_E"); E("B3", "A3", "A3", "taxiway_E"); E("AP0", "R20", "B3", "taxiway_E"); E("R20", "B0", "B3", "taxiway_E");
+                E("R2W", "R20", "10R/28L", "runway"); E("R20", "R2E", "10R/28L", "runway"); E("APW", "AP0", "", "taxiway_E"); E("AP0", "APE", "", "taxiway_E");
+                r += "1300 " + P(0, -320) + " 0.0 gate jets Gate F4\n1300 " + P(200, -320) + " 0.0 gate jets Gate F5\n";
+                r += "120 hold\n111 " + P(-15, -176) + " 4\n115 " + P(15, -176) + "\n";
+                r += "110 1 0.25 0 apron\n111 " + P(-80, -230) + "\n111 " + P(330, -230) + "\n111 " + P(330, -360) + "\n113 " + P(-80, -360) + "\n";
+                auto ktst = std::make_shared<AptGeo>();
+                if (!parseAirport(r, *ktst) || ktst->taxiNodes.size() != 19 || ktst->taxiEdges.size() != 20) { std::printf("FAIL: the taxi network read (%zu nodes, %zu edges)\n", ktst->taxiNodes.size(), ktst->taxiEdges.size()); ++failures; }
+                const AptGeo& G = *ktst;
+                auto LL = [&](double x, double y, double& la, double& lo) { la = la0 + y / kyT; lo = lo0 + x / kxT; };
+                auto XY = [&](double la, double lo, double& x, double& y) { x = (lo - lo0) * kxT; y = (la - la0) * kyT; };
+                auto chipsOf = [](const TaxiRoute& R) { std::string c; for (const auto& ch : R.chips) c += (c.empty() ? "" : " ") + ch.name; return c; };
+                auto holdsOf = [](const TaxiRoute& R) { std::string c; for (const auto& h : R.holds) c += (c.empty() ? "" : " ") + h.runway + (h.cross ? "x" : "") + (h.dest ? "!" : ""); return c; };
+                double gla, glo; LL(0, -320, gla, glo);
+                TaxiDest to10L; to10L.kind = 1; to10L.id = "10L";
+                // from the gate to 10L, the shortest way: B3 (across 10R, at its painted line), B, A2, A, A1; the turns in order
+                const TaxiRoute r1 = planTaxi(G, gla, glo, 0, to10L, nullptr);
+                double hx = 0, hy = 0; if (!r1.holds.empty()) XY(r1.holds[0].lat, r1.holds[0].lon, hx, hy);
+                std::string turns; { double at = 0; for (int k = 0; k < 6; ++k) { const TaxiTurn tn = nextTurn(r1, at); if (!tn.have) break; turns += std::string(tn.dir < 0 ? "L" : tn.dir > 0 ? "R" : "S") + tn.name + " "; at = tn.atM + 1; } }
+                if (!r1.ok || chipsOf(r1) != "B3 B A2 A A1" || holdsOf(r1) != "10R 10L!" || std::fabs(hy + 176) > 2 || std::fabs(hx) > 2 || r1.from != "Gate F4" || r1.to != "Runway 10L" || turns != "LB RA2 LA RA1 " || std::fabs(r1.lengthM - 1770) > 5)
+                    { std::printf("FAIL: the taxi route to 10L: %s / %s / hold at %.0f,%.0f / %s / %.0f m\n", chipsOf(r1).c_str(), holdsOf(r1).c_str(), hx, hy, turns.c_str(), r1.lengthM); ++failures; }
+                // ATC's route typed loosely: put right, the crossing cleared, the guess (aa1) amber
+                const AtcRead a1 = readAtcRoute("b3,b  a-2 a aa1 hld short 10l. crosss 10 r", G);
+                std::string fx; for (const auto& p : a1.fixes) fx += p.first + ">" + p.second + ";";
+                const TaxiRoute r2 = planTaxi(G, gla, glo, 0, to10L, &a1);
+                if (a1.runway != "10L" || a1.vias().size() != 5 || a1.vias()[4] != "A1" || !a1.items[4].unsure || fx != "aa1>A1 (no AA1 here);hld>hold;crosss>cross;" || chipsOf(r2) != "B3 B A2 A A1?" || holdsOf(r2) != "10Rx 10L!" || r2.notes.size() != 1)
+                    { std::printf("FAIL: ATC's route read: %s / %s / %s / %s\n", a1.runway.c_str(), fx.c_str(), chipsOf(r2).c_str(), holdsOf(r2).c_str()); ++failures; }
+                { const AtcRead a2 = readAtcRoute("TAXI TO RWY 9 via A", G), a3 = readAtcRoute("Taxi to runway 10L via B3, B, A2, A, A1. Hold short of runway 10R.", G);
+                  if (a2.runway != "09" || a3.runway != "10L" || a3.vias().size() != 5 || !a3.fixes.empty() || a3.items.back().kind != AtcItem::HOLD_SHORT) { std::printf("FAIL: ATC's route, other ways said (%s, %s, %zu fixes)\n", a2.runway.c_str(), a3.runway.c_str(), a3.fixes.size()); ++failures; } }
+                // out-of-date scenery: a taxiway ATC names that is not there (C): the nearest way instead, amber, and said
+                const AtcRead a4 = readAtcRoute("taxi to runway 10L via B3 B C A1", G);
+                const TaxiRoute r4 = planTaxi(G, gla, glo, 0, to10L, &a4);
+                int amber = 0; for (const auto& sg : r4.segs) amber += sg.q == 1;
+                if (!r4.ok || chipsOf(r4) != "B3 B C? A1" || amber != 2 || r4.notes.empty() || r4.notes[0].find("C is not in this scenery") != 0) { std::printf("FAIL: a missing taxiway: %s, %d amber\n", chipsOf(r4).c_str(), amber); ++failures; }
+                // off the layout (a new apron not in the scenery): from the nearest taxiway, said; no taxi network at all: a straight line
+                double ola, olo; LL(400, -330, ola, olo);
+                const TaxiRoute r5 = planTaxi(G, ola, olo, 0, to10L, nullptr);
+                AptGeo bare = G; bare.taxiNodes.clear(); bare.taxiEdges.clear();
+                const TaxiRoute r6 = planTaxi(bare, gla, glo, 0, to10L, nullptr);
+                if (!r5.offLayout || r5.segs.empty() || r5.segs[0].q != 3 || !r6.noNetwork || r6.segs.size() != 1 || r6.segs[0].q != 2 || holdsOf(r6) != "10L!") { std::printf("FAIL: off the layout / no taxi network\n"); ++failures; }
+                // to a stand, along a taxiway it is on; the progress along it
+                double ala, alo; LL(-700, 182, ala, alo);
+                TaxiDest toF5; toF5.kind = 2; toF5.id = "Gate F5";
+                const TaxiRoute r7 = planTaxi(G, ala, alo, 90, toF5, nullptr);
+                double pla, plo; LL(-500, 120, pla, plo);
+                const TaxiProgress pr = taxiProgress(r7, pla, plo, 100);
+                if (!r7.ok || chipsOf(r7) != "A A2 B B3" || holdsOf(r7) != "10R" || r7.segs.back().q != 3 || std::fabs(pr.alongM - 262) > 3 || pr.offM > 1) { std::printf("FAIL: to a stand: %s %s, along %.0f\n", chipsOf(r7).c_str(), holdsOf(r7).c_str(), pr.alongM); ++failures; }
+                {   // an intersection departure: 28R at A4 (by its taxiway onto the runway, held short there); typed as ATC says it; one not there
+                    TaxiDest at4; at4.kind = 1; at4.id = "28R"; at4.at = "A4";
+                    const TaxiRoute ri = planTaxi(G, gla, glo, 0, at4, nullptr);
+                    double ix = 0, iy = 0; if (!ri.holds.empty()) XY(ri.holds.back().lat, ri.holds.back().lon, ix, iy);
+                    const AtcRead ai = readAtcRoute("Taxi to runway 28R at A-4 via B3 B A3", G);
+                    const TaxiRoute ra = planTaxi(G, gla, glo, 0, at4, &ai);
+                    TaxiDest bad = at4; bad.at = "B";
+                    const TaxiRoute rb = planTaxi(G, gla, glo, 0, bad, nullptr);
+                    const auto en = runwayEntries(G, "28R");
+                    if (!ri.ok || ri.to != "Runway 28R at A4" || holdsOf(ri) != "10R 28R!" || std::fabs(ix - 500) > 3 || std::fabs(iy - 224) > 3 || ai.at != "A4" || ai.runway != "28R" || chipsOf(ra) != "B3 B A3 A4"
+                        || rb.notes.empty() || rb.notes[0].find("No taxiway B onto runway 28R") != 0 || rb.to != "Runway 28R" || en.size() != 2 || en[0].first != "A4" || en[1].first != "A1")
+                        { std::printf("FAIL: an intersection departure: %s / %s / hold at %.0f,%.0f / at %s / %s / %zu entries\n", ri.to.c_str(), holdsOf(ri).c_str(), ix, iy, ai.at.c_str(), chipsOf(ra).c_str(), en.size()); ++failures; }
+                }
+                {   // a standard taxi route by name (KPHX's, as published): read, typos and all, and its taxiways put in its place
+                    AptGeo phx; phx.icao = "KPHX";
+                    { AptGeo::Runway r1; r1.idA = "8"; r1.idB = "26"; phx.runways.push_back(r1); AptGeo::Runway r2; r2.idA = "7L"; r2.idB = "25R"; phx.runways.push_back(r2); }
+                    for (const char* n : {"C", "S", "D", "D9", "E", "B", "T", "R"}) { AptGeo::TaxiEdge e; e.name = n; phx.taxiEdges.push_back(e); }
+                    const AtcRead p1 = readAtcRoute("Taxi to runway 7L via South Route", phx), p2 = readAtcRoute("rwy 08 via nroth rte", phx), p3 = readAtcRoute("taxi via south route", G);
+                    const auto pr = taxiProcedures("KPHX");
+                    bool south = false; for (const TaxiProc& q : pr) south |= q.name == "South Route" && q.to == "07L" && q.vias.size() == 5 && q.vias[3] == "D9";
+                    if (p1.runway != "7L" || p1.items.size() != 2 || p1.items[1].kind != AtcItem::PROCEDURE || p1.items[1].id != "South Route" || p2.runway != "8" || p2.items.size() != 2 || p2.items[1].id != "North Route"
+                        || p2.fixes.empty() || std::any_of(p3.items.begin(), p3.items.end(), [](const AtcItem& i) { return i.kind == AtcItem::PROCEDURE; }) || pr.size() != 12 || !south || runwayKey("8") != runwayKey("08"))
+                        { std::printf("FAIL: KPHX's standard taxi routes (%s, %zu; %s, %zu)\n", p1.runway.c_str(), p1.items.size(), p2.runway.c_str(), p2.items.size()); ++failures; }
+                }
+                {   // the other airports' standard routes: Denver's names, Porto's and Bermuda's by stand, "standard taxi route" read
+                    AptGeo den; den.icao = "KDEN";
+                    { AptGeo::Runway r; r.idA = "8"; r.idB = "26"; den.runways.push_back(r); }
+                    for (const char* n : {"F", "Z", "M", "L", "EF"}) { AptGeo::TaxiEdge e; e.name = n; den.taxiEdges.push_back(e); }
+                    AptGeo opo; opo.icao = "LPPR";
+                    { AptGeo::Runway r; r.idA = "17"; r.idB = "35"; opo.runways.push_back(r); }
+                    for (const char* n : {"S1", "S2", "B"}) { AptGeo::TaxiEdge e; e.name = n; opo.taxiEdges.push_back(e); }
+                    const AtcRead d1 = readAtcRoute("runway 8 via frezee route", den), o1 = readAtcRoute("taxi runway 35 via standard taxi route", opo);
+                    const bool listOk = standInList("S09 (Gate) (E)", "S08-S12") && !standInList("S13 (Gate) (E)", "S08-S12") && standInList("S71 (Cargo Apron S) (D)", "S51-S57,S70-S73")
+                                        && standInList("Apron W (GA) (B)", "W") && standInList("Apron IV", "IV") && !standInList("Gate 12A", "10-12");
+                    if (d1.items.size() != 2 || d1.items[1].kind != AtcItem::PROCEDURE || d1.items[1].id != "Freeze Route" || o1.runway != "35" || o1.items.size() != 2 || o1.items[1].id != "Standard Route"
+                        || taxiProcedures("KDEN").size() != 4 || taxiProcedures("KLAX").size() != 6 || taxiProcedures("LPPR").size() != 32 || taxiProcedures("TXKF").size() != 12 || !listOk)
+                        { std::printf("FAIL: the standard taxi routes of KDEN, KLAX, LPPR, TXKF (%zu %zu)\n", d1.items.size(), o1.items.size()); ++failures; }
+                }
+                // on the Map: the panel, the plan, ATC's page, the guidance
+                SimState tx = mp;
+                tx.map.lat = gla; tx.map.lon = glo; tx.map.hdgTrue = 0; tx.map.gsKt = 0; tx.map.onGround = true; tx.map.aglFt = 0;
+                tx.map.airports = {ktst}; tx.map.airportPoints = {{"KTST", la0, lo0, 1, "", 7900}};
+                taxiGuideTest(6); taxiGuideTest(1);
+                shot(tx, APP_MAP, "map_taxi_open");
+                taxiGuideTest(2, "", 1, "28R");
+                shot(tx, APP_MAP, "map_taxi_entries");
+                taxiGuideTest(2, "", 1, "10L");
+                shot(tx, APP_MAP, "map_taxi_plan");
+                if (taxiGuideTest(0) != 1 || chipsOf(taxiGuideRoute()) != "B3 B A2 A A1") { std::printf("FAIL: the Map's taxi plan (%s)\n", chipsOf(taxiGuideRoute()).c_str()); ++failures; }
+                taxiGuideTest(5, "b3,b  a-2 a aa1 hld short 10l. crosss 10 r");
+                shot(tx, APP_MAP, "map_taxi_atc");
+                taxiGuideTest(6); taxiGuideTest(1); shot(tx, APP_MAP, "map_taxi_open");
+                taxiGuideTest(3, "taxi to runway 10L via B3 B C A1");
+                shot(tx, APP_MAP, "map_taxi_missing");
+                taxiGuideTest(4);
+                SimState gd = tx; double la, lo;
+                LL(0, -230, la, lo); gd.map.lat = la; gd.map.lon = lo; gd.map.gsKt = 9;
+                shot(gd, APP_MAP, "map_taxi_guide_hold");
+                LL(-400, 50, la, lo); gd.map.lat = la; gd.map.lon = lo; gd.map.hdgTrue = 270; gd.map.gsKt = 19;
+                shot(gd, APP_MAP, "map_taxi_guide_turn");
+                if (taxiGuideTest(0) != 2) { std::printf("FAIL: the taxi guidance\n"); ++failures; }
+                LL(-1150, 222, la, lo); gd.map.lat = la; gd.map.lon = lo; gd.map.hdgTrue = 0; gd.map.gsKt = 0;
+                shot(gd, APP_MAP, "map_taxi_guide_end");
+                taxiGuideTest(6);
+            }
+            if (const char* promo = std::getenv("XPT_PROMO_TAXI")) {   // (the forum's pictures of the taxi guide, at a real airport: KPHX, gate C9 to 7L by the West Route)
+                auto apt = std::make_shared<AptGeo>();
+                std::ifstream in(promo); std::stringstream ss; ss << in.rdbuf();
+                if (parseAirport(ss.str(), *apt)) {
+                    SimState pt = mp;
+                    double gLat = 33.433494, gLon = -111.996913, gHdg = 0;   // (gate C9; XPT_PROMO_GATE "lat,lon,heading" for another)
+                    if (const char* gp = std::getenv("XPT_PROMO_GATE")) std::sscanf(gp, "%lf,%lf,%lf", &gLat, &gLon, &gHdg);
+                    pt.map.lat = gLat; pt.map.lon = gLon; pt.map.hdgTrue = (float)gHdg; pt.map.gsKt = 0; pt.map.onGround = true; pt.map.aglFt = 0;
+                    pt.map.airports = {apt}; pt.map.airportPoints = {{apt->icao, gLat, gLon, 1, "", 11489}};
+                    const char* text = std::getenv("XPT_PROMO_TEXT") ? std::getenv("XPT_PROMO_TEXT") : "taxi to runway 7L via west route";
+                    taxiGuideTest(6); taxiGuideTest(1);
+                    shot(pt, APP_MAP, "promo_taxi_open");   // (the airport known: a frame)
+                    taxiGuideTest(3, text);
+                    shot(pt, APP_MAP, "promo_taxi_plan");
+                    const TaxiRoute rt = taxiGuideRoute();
+                    taxiGuideTest(5, text);
+                    shot(pt, APP_MAP, "promo_taxi_atc");
+                    taxiGuideTest(6); taxiGuideTest(1); shot(pt, APP_MAP, "promo_taxi_open"); taxiGuideTest(3, text); shot(pt, APP_MAP, "promo_taxi_plan");
+                    taxiGuideTest(4);
+                    const double along = std::getenv("XPT_PROMO_ALONG") ? std::atof(std::getenv("XPT_PROMO_ALONG")) : rt.lengthM * 0.35;
+                    float trk = 0; const TaxiPt at = taxiPointAt(rt, along, &trk);
+                    SimState gd = pt; gd.map.lat = at.lat; gd.map.lon = at.lon; gd.map.hdgTrue = trk; gd.map.gsKt = 14;
+                    for (int k = 0; k < 2; ++k) shot(gd, APP_MAP, "promo_taxi_guide");   // (settled: the map eased to the aircraft)
+                    std::printf("promo taxi: %s, %.0f m, %zu chips, at %.0f m\n", rt.ok ? "ok" : "NOT OK", rt.lengthM, rt.chips.size(), along);
+                    taxiGuideTest(6);
+                }
+            }
+            {   // an aircraft's own tablet given back to it: kept with the settings, by its .acf
+                setCockpitTabletOff("Felis_747-200.acf", true); setCockpitTabletOff("other.acf", true); setCockpitTabletOff("other.acf", false);
+                const std::string st = settingsToText();
+                setCockpitTabletOff("Felis_747-200.acf", false);
+                settingsFromText(st);
+                if (st.find("cockpit_off=Felis_747-200.acf\n") == std::string::npos || !cockpitTabletOff("Felis_747-200.acf") || cockpitTabletOff("other.acf")) { std::printf("FAIL: the aircraft's own tablet given back\n"); ++failures; }
+                SimState sg = mp; sg.panel[2] = 1024; sg.panel[3] = 768; sg.acfFile = "Felis_747-200.acf";
+                shot(sg, APP_SETTINGS, "settings_cockpit_off");
+                setCockpitTabletOff("Felis_747-200.acf", false);
+            }
+            {   // the map's cost at a big airport: a layout with as many lines and as much pavement as the largest (KORD, KATL), timed
+                const double la0 = 41.98, lo0 = -87.90, kxB = std::cos(la0 * 3.14159265 / 180) * 111320.0, kyB = 110540.0;
+                auto P = [&](double x, double y) { char b[64]; std::snprintf(b, sizeof b, "%.8f %.8f", la0 + y / kyB, lo0 + x / kxB); return std::string(b); };
+                std::string r = "1 668 0 0 KBIG Big Test\n";
+                for (int i = 0; i < 8; ++i) r += "100 60 1 0 0.25 1 2 1 0" + std::to_string(i + 1) + " " + P(-2500, -2000 + i * 500) + " 0 0 3 0 0 0 " + std::to_string(i + 19) + " " + P(2500, -2000 + i * 500 + 300) + " 0 0 3 0 0 0\n";
+                for (int k = 0; k < 900; ++k) {   // pavement: 900 squares of 10 x 10 bezier-free nodes each side
+                    const double cx = -2400 + (k % 30) * 160, cy = -2300 + (k / 30) * 155;
+                    r += "110 1 0.25 0 pave\n";
+                    for (int e = 0; e < 40; ++e) { const double t = e / 40.0 * 6.2831853; r += "111 " + P(cx + 60 * std::cos(t), cy + 60 * std::sin(t)) + "\n"; }
+                    r.replace(r.rfind("111 "), 4, "113 ");
+                }
+                for (int k = 0; k < 2500; ++k) {   // painted lines: 2500 of 60 points (taxi centre lines, curved)
+                    const double cx = -2500 + (k % 50) * 100, cy = -2500 + (k / 50) * 100;
+                    r += "120 line\n";
+                    for (int e = 0; e < 60; ++e) { const double t = e / 60.0 * 3.14159; r += "111 " + P(cx + 45 * std::cos(t), cy + 45 * std::sin(t)) + " 1\n"; }
+                    r.replace(r.rfind("111 "), 4, "115 ");
+                }
+                for (int k = 0; k < 400; ++k) r += "1300 " + P(-2000 + (k % 40) * 100, 2600 + (k / 40) * 40) + " 0.0 gate jets G" + std::to_string(k) + "\n";
+                auto big = std::make_shared<AptGeo>();
+                double bla = la0, blo = lo0;
+                if (const char* real = std::getenv("XPT_BENCH_APT")) {   // (a real airport's rows, from X-Plane's apt.dat, to time instead)
+                    std::ifstream in(real); std::stringstream ss; ss << in.rdbuf();
+                    if (parseAirport(ss.str(), *big) && !big->runways.empty()) { latLonOf(big->runways[0].a, bla, blo); double l2, o2; latLonOf(big->runways[0].b, l2, o2); bla = (bla + l2) * 0.5; blo = (blo + o2) * 0.5; }
+                } else parseAirport(r, *big);
+                SimState bm = mp;
+                bm.map.lat = bla; bm.map.lon = blo; bm.map.airports = {big}; bm.map.airportPoints = {{big->icao.empty() ? "KBIG" : big->icao, bla, blo, 1, "", 13000}};
+                openApp(APP_MAP); mapCommand(1); mapCommand(1);   // (out to see it all: the most drawn)
+                auto bench = [&](const char* what) {
+                    for (int i = 0; i < 3; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30; ImGui::NewFrame(); Actions act; build(fonts, bm, 800, kLogicalH, act); ImGui::Render(); }
+                    double msBuild = 0, msClip = 0;
+                    size_t verts = 0;
+                    for (int i = 0; i < 20; ++i) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30; ImGui::NewFrame(); Actions act; build(fonts, bm, 800, kLogicalH, act); ImGui::Render();
+                        const auto t1 = std::chrono::steady_clock::now();
+                        std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); verts = 0; for (const auto& x : b) verts += x.i.size();
+                        msBuild += std::chrono::duration<double, std::milli>(t1 - t0).count(); msClip += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+                    }
+                    std::printf("map at %s (%s): build %.2f ms, clip %.2f ms a frame, %zu vertices (%zu lines, %zu pavement triangles)\n", big->icao.c_str(), what, msBuild / 20, msClip / 20, verts, big->lines.size(), big->pavement.size() / 3);
+                };
+                bench("zoomed out");
+                mapCommand(0); mapCommand(0); mapCommand(0);
+                bench("close in");
+                for (int i = 0; i < 40; ++i) mapCommand(1);
+                const Settings keepS = settings();
+                settings().mapOutlines = settings().mapTimeZones = settings().mapDaylight = settings().mapTraffic = true;
+                bm.map.utc = 1764600000;
+                for (int i = 0; i < 1500; ++i) { MapState::Traffic tr; tr.lat = -50 + (i * 37 % 1000) / 10.0; tr.lon = -170 + (i * 91 % 3400) / 10.0; tr.altFt = 35000; tr.hdg = (float)(i * 13 % 360); tr.gsKt = 450; tr.callsign = "AAL" + std::to_string(i); tr.type = "B738"; bm.map.traffic.push_back(tr); }
+                bench("the world");
+                for (int i = 0; i < 40; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30; ImGui::NewFrame(); Actions act; build(fonts, bm, 800, kLogicalH, act); ImGui::Render(); }   // (the range eased in)
+                if (tabletQuietCap() != 10) { std::printf("FAIL: the map far out and still is not drawn at the quiet rate\n"); ++failures; }
+                {   // moved toward a pole far out, the zoom stays as it was (it zoomed further and further out, 2026-12-03)
+                    auto frames = [&](int n) { for (int i = 0; i < n; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30; ImGui::NewFrame(); Actions act; build(fonts, bm, 800, kLogicalH, act); ImGui::Render(); } };
+                    double la0, lo0, la1, lo1; int z0, z1; float vr0, vr1;
+                    mapView(la0, lo0, z0, vr0);
+                    for (int k = 0; k < 6; ++k) { mapCommand(5); frames(30); }
+                    mapView(la1, lo1, z1, vr1);
+                    { static std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_map_world_north.png"); }
+                    const double s0 = std::cos(la0 * 3.14159265 / 180) / vr0, s1 = std::cos(la1 * 3.14159265 / 180) / vr1;   // (the scale, give or take a constant)
+                    if (!(la1 > la0 + 5) || std::fabs(s1 / s0 - 1) > 0.02) { std::printf("FAIL: the zoom changed as the map moved north (%.1f to %.1f deg, %.3f)\n", la0, la1, s1 / s0); ++failures; }
+                    mapCommand(2); frames(60);
+                }
+                if (std::getenv("XPT_BENCH_APT")) {   // (which layer costs what)
+                    {   // VATSIM's airspaces: as many FIRs and points as VATSpy's (about 700 rings, 150 points each)
+                        auto as = std::make_shared<AirspaceSet>();
+                        for (int k = 0; k < 700; ++k) {
+                            AirspaceArea ar; ar.id = "F" + std::to_string(k);
+                            const double cla = -60 + (k % 35) * 3.5, clo = -175 + (k / 35) * 17.0;
+                            ar.la0 = cla - 2; ar.la1 = cla + 2; ar.lo0 = clo - 8; ar.lo1 = clo + 8; ar.labelLat = cla; ar.labelLon = clo;
+                            std::vector<std::pair<float, float>> ring;
+                            for (int e = 0; e <= 150; ++e) { const double t = e / 150.0 * 6.2831853; ring.push_back({(float)(cla + 1.7 * std::sin(t) + 0.1 * std::sin(t * 9)), (float)(clo + 7.5 * std::cos(t))}); }
+                            ar.rings.push_back(ring);
+                            as->areas.push_back(ar);
+                        }
+                        bm.map.airspaces = as; settings().mapAirspaces = true;
+                        bench("the world, VATSIM airspaces");
+                        settings().mapAirspaces = false; bm.map.airspaces.reset();
+                    }
+                    settings().mapOutlines = false; bench("the world, no outlines"); settings().mapOutlines = true;
+                    settings().mapTimeZones = false; bench("the world, no time zones"); settings().mapTimeZones = true;
+                    settings().mapTraffic = false; bench("the world, no traffic"); settings().mapTraffic = true;
+                    settings().mapDaylight = false; bench("the world, no night"); settings().mapDaylight = true;
+                }
+                shot(bm, APP_MAP, "map_world");
+                for (int i = 0; i < 8; ++i) mapCommand(0);
+                bench("a continent");
+                if (tabletQuietCap() != 0) { std::printf("FAIL: the quiet rate closer in\n"); ++failures; }
+                settings() = keepS;
+                for (int i = 0; i < 40; ++i) mapCommand(0);
+                for (int i = 0; i < 4; ++i) mapCommand(1);
+                bm.map.traffic.clear();
+                shot(bm, APP_MAP, "map_big_airport");
+                taxiGuideTest(6);   // (the map as it was: following, its usual range)
+            }
+            if (geo.helipads.size() != 1 || geo.helipads[0].id != "H1" || std::fabs(geo.helipads[0].hdg - 45) > 0.1f || std::fabs(geo.helipads[0].lenM - 24) > 0.1f)
+                { std::printf("FAIL: the test airport's helipad (%zu)\n", geo.helipads.size()); ++failures; }
+            settings().mapHelipads = false; shot(mp, APP_MAP, "map_airport_no_helipads"); settings().mapHelipads = true;
+            openApp(APP_MAP); mapCommand(0); mapCommand(0); shot(mp, APP_MAP, "map_airport_helipad");
+            {   // a tap on the helipad: it is selected (outlined in the theme's colour) and its card opens
+                for (int k = 0; k < 5; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(376, 250); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                    ImGui::NewFrame(); Actions act; build(fonts, mp, 800, kLogicalH, act); ImGui::Render(); }
+                std::string hk; const int hkind = mapSelectedKind(&hk);
+                if (hkind != 8 || hk != "KXPT|0") { std::printf("FAIL: a tap on the helipad selects it (%d %s)\n", hkind, hk.c_str()); ++failures; }
+                shot(mp, APP_MAP, "map_airport_helipad_card"); mapSelect(0, "");
+            }
+            mapCommand(0); mapCommand(0); mapCommand(0); shot(mp, APP_MAP, "map_airport_helipad_close"); for (int i = 0; i < 5; ++i) mapCommand(1);
+            {   // as the emulator gives it: airports as dots only (no layouts), tapped for their card
+                SimState em = mp; em.map.airports.clear(); em.map.lat = 41.75; em.map.lon = -86.40;
+                em.map.airportPoints = {{"KSBN", 41.7087, -86.3173, 1, "South Bend Intl", 8500}, {"KORD", 41.9786, -87.9048, 1, "Chicago O'Hare Intl", 13000}};
+                std::string got;
+                auto tapAt = [&](float x, float y) {
+                    const bool downs[5] = {false, true, true, false, false};
+                    for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                        ImGui::NewFrame(); Actions act; build(fonts, em, 800, kLogicalH, act); ImGui::Render(); if (!act.airportOpen.empty()) got = act.airportOpen; }
+                };
+                openApp(APP_MAP); for (int i = 0; i < 9; ++i) mapCommand(1); shot(em, APP_MAP, "map_airport_dots");
+                float fx = -1, fy = -1;
+                for (float yy = 150; yy < 400 && got.empty(); yy += 5) for (float xx = 280; xx < 560 && got.empty(); xx += 5) { tapAt(xx, yy); if (!got.empty()) { fx = xx; fy = yy; } }
+                if (got.empty()) { std::printf("FAIL: an airport's dot on the map cannot be tapped\n"); ++failures; }
+                else {
+                    shot(em, APP_MAP, "map_airport_dot_card");
+                    // by finger too: one tap opens its card
+                    mapSelect(0, ""); setTouchInput(true); got.clear();
+                    for (int k = 0; k < 10; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.1f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, em, 800, kLogicalH, act); ImGui::Render(); }   // (no double tap left over)
+                    got.clear(); tapAt(fx, fy);
+                    if (got.empty()) { std::printf("FAIL: one finger tap on the map opened no card\n"); ++failures; }
+                    setTouchInput(false);
+                }
+                {   // its VATSIM ATC badge: tapped, the card (with the controllers)
+                    mapSelect(0, ""); got.clear();
+                    em.vatsimAtc = {{"SBN_TWR", "118.950", "South Bend Tower", "", 4}, {"KSBN_ATIS", "135.200", "", "INFO B", 7}}; em.vatsimAtcHave = true;
+                    const bool was = settings().mapVatsimAtc; settings().mapVatsimAtc = true;
+                    for (float yy = 150; yy < 400 && got.empty(); yy += 4) for (float xx = 280; xx < 600 && got.empty(); xx += 4) {
+                        tapAt(xx, yy); if (!got.empty() && got != "KSBN") got.clear();
+                    }
+                    if (got.empty()) { std::printf("FAIL: no KSBN card from the map\n"); ++failures; }
+                    else shot(em, APP_MAP, "map_airport_atc_card");
+                    settings().mapVatsimAtc = was;
+                }
+                mapSelect(0, ""); for (int i = 0; i < 9; ++i) mapCommand(0);
+                {   // the plan's SID, STAR and ILS (built above) on the map, at 60 nm
+                    SimState u = em; u.plan = g_testPlan; planToRoute(u.plan, u.map); u.map.procedures = g_testProcs; u.map.lat = 41.95; u.map.lon = -87.2;
+                    for (int k = 0; k < 30; ++k) mapCommand(1);   // (the farthest out, as the map was here) then in to 60 nm
+                    for (int k = 0; k < 7; ++k) mapCommand(0);
+                    mapCommand(2); shot(u, APP_MAP, "map_procedures");
+                    if (!u.map.procedures.empty() && !u.map.procedures[0].pts.empty()) {   // close in on the SID: each fix tagged once
+                        u.map.lat = u.map.procedures[0].pts.back().lat; u.map.lon = u.map.procedures[0].pts.back().lon;
+                        for (int k = 0; k < 5; ++k) mapCommand(0); shot(u, APP_MAP, "map_procedures_close"); for (int k = 0; k < 5; ++k) mapCommand(1); }
+                    for (int k = 0; k < 7; ++k) mapCommand(1);
+                }
+            }
+            {   // the frame's cost at every zoom step, from the farthest in to the closest, every layer on (a step costing
+                // much more than the others is how "zoomed right in, the sim freezes" shows here)
+                settings().mapTimeZones = true; settings().mapOutlines = true; settings().mapRings = true; settings().mapIls = true;
+                settings().mapNavaids = true; settings().mapWaypoints = true;
+                for (int i = 0; i < 40; ++i) mapCommand(1);   // all the way out
+                double worst = 0; int worstStep = -1;
+                for (int step = 0; step < 40; ++step) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < 8; ++i) {
+                        io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.25f; io.AddMousePosEvent(420, 260);
+                        ImGui::NewFrame(); Actions act; build(fonts, mp, 800, kLogicalH, act); ImGui::Render();
+                    }
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 8;
+                    const ImDrawData* dd = ImGui::GetDrawData();
+                    std::printf("map step %2d: %6.2f ms a frame, %d vertices\n", step, ms, dd ? dd->TotalVtxCount : 0);
+                    if (ms > worst) { worst = ms; worstStep = step; }
+                    mapCommand(0);   // one step in
+                }
+                if (worst > 40) { std::printf("FAIL: the map takes %.0f ms a frame at zoom step %d\n", worst, worstStep); ++failures; }
+                // a gate's card: the airlines that park there, decoded
+                if (geo.stands[0].airlines != "DAL AAL zzz" || geo.stands[0].size != "E" || !airlineName("dal") || airlineName("ZZZ")) { std::printf("FAIL: stand airlines (%s)\n", geo.stands[0].airlines.c_str()); ++failures; }
+                for (int i = 0; i < 6; ++i) mapCommand(1);
+                { SimState g2 = mp; g2.map.lat = 41.7026; g2.map.lon = -86.3236; mapSelect(6, "KXPT|0"); shot(g2, APP_MAP, "map_gate"); mapSelect(0, ""); }
+                for (int i = 0; i < 6; ++i) mapCommand(0);
+                settings().mapOutlines = false; settings().mapWaypoints = false;
+            }
+            settings().mapSource = 1; settings().mapHeadingUp = true; settings().mapLocalTime = false;
+            shot(mp, APP_MAP, "map_satellite_heading");
+            settings().mapSource = 0; settings().mapHeadingUp = false; settings().mapTimeZones = true; settings().mapLocalTime = true;
+            // zoomed out with the time zones: press - a few times
+            openApp(APP_MAP);
+            for (int k = 0; k < 7; ++k) {   // press - (its bubble at the bottom left)
+                const bool downs[4] = {false, true, false, false};
+                for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(26, kLogicalH - 25); io.AddMouseButtonEvent(0, d);
+                    ImGui::NewFrame(); Actions act; build(fonts, mp, 800, kLogicalH, act); ImGui::Render(); }
+            }
+            shot(mp, APP_MAP, "map_timezones");
+            settings().mapTimeZones = false; settings().mapLocalTime = false;
+        }
+        {   // the map's traffic and outlines
+            SimState mp = t;
+            mp.map.havePos = true; mp.map.lat = 41.70; mp.map.lon = -86.30; mp.map.hdgTrue = 270; mp.map.altFt = 3000; mp.map.utc = 1795312200;
+            mp.map.traffic = {{41.76, -86.20, 3400, 250, 210, -800, false, "N172SP", "C172"}, {41.62, -86.45, 11000, 90, 420, 1500, false, "DAL1234", "A321"},
+                              {41.705, -86.33, 774, 0, 0, 0, true, "SKW55", "CRJ9"}};
+            settings().mapTraffic = true; settings().mapOutlines = true; settings().mapAirports = false;
+            showOnMap(41.70, -86.30);
+            for (int k = 0; k < 5; ++k) {   // press - five times: about 50 nm across
+                const bool downs[4] = {false, true, false, false};
+                for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(26, kLogicalH - 25); io.AddMouseButtonEvent(0, d);
+                    ImGui::NewFrame(); Actions act; build(fonts, mp, 800, kLogicalH, act); ImGui::Render(); }
+            }
+            shot(mp, APP_MAP, "map_traffic_outlines");
+            settings().mapAirports = true; settings().mapOutlines = false;
+        }
+        {   // tapping on the map: a traffic card (with VATSIM), a navaid card (with Morse)
+            auto tap = [&](const SimState& st, float x, float y) {
+                const bool downs[4] = {false, true, false, false};
+                for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                    ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); }
+            };
+            SimState mp = t;
+            mp.map.havePos = true; mp.map.lat = 41.70; mp.map.lon = -86.30; mp.map.hdgTrue = 90; mp.map.altFt = 3000; mp.map.utc = 1795312200;
+            mp.map.traffic = {{41.775, -86.30, 11000, 270, 280, -1200, false, "DAL1234", "A321"}};
+            mp.map.navaids = {{3, 41.70, -86.40, 111.70f, -3, "SBN", "SOUTH BEND"}};
+            VatsimPilot& v = mp.map.vatsim;
+            v.found = v.hasPlan = true; v.callsign = "DAL1234"; v.name = "Jane Pilot KSBN"; v.cid = "1234567"; v.server = "USA-EAST"; v.rating = "PPL"; v.squawk = "4521";
+            v.logon = "04:55Z"; v.qnhMb = 1013; v.rules = "IFR"; v.aircraft = "A321"; v.aircraftFull = "A321/L"; v.departure = "KORD"; v.arrival = "KDTW"; v.alternate = "KCLE";
+            v.cruiseAlt = "FL320"; v.cruiseTas = "450"; v.depTime = "0500"; v.enroute = "0105"; v.fuel = "0300"; v.route = "WYNDE2 ELX DORET KKISS"; v.remarks = "PBN/A1B1C1D1 /V/ SIMBRIEF";
+            settings().mapTraffic = true; settings().mapNavaids = true; settings().mapAirports = false; settings().mapWaypoints = false;
+            showOnMap(41.70, -86.30);
+            mapCommand(1); mapCommand(1); mapCommand(1); mapCommand(1);   // 5 nm (1, 1.5, 2, 3, 5)
+            for (int k = 0; k < 20; ++k) tap(mp, -1000, -1000);   // the zoom settles
+            const float cy = (28 + 46 + kLogicalH) * 0.5f, unitsPerNm = (kLogicalH - 28 - 46) * 0.5f / 5.0f;
+            tap(mp, 400, cy - 4.5f * unitsPerNm);   // the traffic, 4.5 nm north
+            shot(mp, APP_MAP, "map_card_traffic");
+            tap(mp, 400 - 4.48f * unitsPerNm, cy);   // the VOR, 4.5 nm west
+            shot(mp, APP_MAP, "map_card_vor");
+            tap(mp, 700, 300);   // an empty place: the card closes
+            {   // a crowd: labels find free places around their aircraft, never over each other
+                SimState crowd = mp;
+                crowd.map.traffic.clear();
+                const char* cs[8] = {"UAL12", "AAL845", "SWA2231", "DAL77", "JBU402", "N123AB", "SKW5521", "ENY3310"};
+                for (int i = 0; i < 8; ++i)
+                    crowd.map.traffic.push_back({41.70 + 0.012 * (i % 3) - 0.01, -86.30 + 0.018 * i - 0.06, 3000.0f + i * 700, 90.0f + i * 30, 250, 0, false, cs[i], i % 2 ? "B738" : "A320"});
+                shot(crowd, APP_MAP, "map_traffic_crowd");
+                // one closing head-on, 200 ft above, 0.5 nm out: TCAS RA range (it pulses red)
+                SimState ra = mp;
+                ra.map.aglFt = 2400; ra.map.altFt = 3000; ra.map.gsKt = 140; ra.map.hdgTrue = 0;
+                ra.map.traffic = {{41.70 + 0.5 / 60.0, -86.30, 3200, 180, 250, -300, false, "N555RA", "C172"}, {41.70 + 3.0 / 60.0, -86.33, 9000, 90, 250, 0, false, "FAR123", "B738"}};
+                if (!trafficInRA(ra.map, ra.map.traffic[0]) || trafficInRA(ra.map, ra.map.traffic[1])) { std::printf("FAIL: TCAS RA range\n"); ++failures; }
+                {   // a traffic advisory from 2 nm (1.8 nm out, level, not closing fast); none on the ground
+                    SimState ta = ra;
+                    ta.map.traffic = {{41.70 + 1.8 / 60.0, -86.30, 3300, 0, 140, 0, false, "N1TA", "C172"}};
+                    if (trafficThreat(ta.map, ta.map.traffic[0]) != 1) { std::printf("FAIL: TCAS TA at 2 nm (%d)\n", trafficThreat(ta.map, ta.map.traffic[0])); ++failures; }
+                    ta.map.onGround = true; ta.map.aglFt = 0;
+                    if (trafficThreat(ta.map, ta.map.traffic[0]) != 0) { std::printf("FAIL: no TCAS on the ground\n"); ++failures; }
+                }
+                {   // a distance limit: an airliner head-on at our level, closing at 900 kt, is not coloured 10 nm out (TCAS's time test alone
+                    // would make it a TA), is a TA at 5 nm, and not an RA until within 3 nm
+                    SimState far = ra;
+                    far.map.aglFt = 15000; far.map.altFt = 15000; far.map.gsKt = 450; far.map.hdgTrue = 0;
+                    far.map.traffic = {{41.70 + 10.0 / 60.0, -86.30, 15000, 180, 450, 0, false, "FAR900", "B738"}};
+                    if (trafficThreat(far.map, far.map.traffic[0]) != 0) { std::printf("FAIL: traffic 10 nm out coloured (%d)\n", trafficThreat(far.map, far.map.traffic[0])); ++failures; }
+                    far.map.traffic[0].lat = 41.70 + 5.0 / 60.0;
+                    if (trafficThreat(far.map, far.map.traffic[0]) != 1) { std::printf("FAIL: traffic 5 nm out closing fast not a TA (%d)\n", trafficThreat(far.map, far.map.traffic[0])); ++failures; }
+                    far.map.traffic[0].lat = 41.70 + 3.5 / 60.0;
+                    if (trafficThreat(far.map, far.map.traffic[0]) == 2) { std::printf("FAIL: an RA beyond 3 nm\n"); ++failures; }
+                    far.map.traffic[0].lat = 41.70 + 2.5 / 60.0;
+                    if (trafficThreat(far.map, far.map.traffic[0]) != 2) { std::printf("FAIL: no RA at 2.5 nm head-on (%d)\n", trafficThreat(far.map, far.map.traffic[0])); ++failures; }
+                }
+                {   // a runway collision: we are on runway 27 and traffic is 2 nm out on final for it; then we are on short final and it is on the runway
+                    SimState rc = mp;
+                    rc.map.lat = 41.70; rc.map.lon = -86.32; rc.map.onGround = true; rc.map.aglFt = 0; rc.map.altFt = 800; rc.map.gsKt = 0; rc.map.hdgTrue = 270;
+                    rc.map.traffic = {{41.70, -86.26, 1400, 270, 140, -700, false, "N2FIN", "B738"}};
+                    { AptGeo g; AptGeo::Runway r; r.a = mercOf(41.70, -86.335); r.b = mercOf(41.70, -86.305); r.widthM = 45.72; r.idA = "09"; r.idB = "27"; g.runways.push_back(r);
+                      rc.map.airports = {std::make_shared<AptGeo>(g)}; }
+                    if (trafficThreat(rc.map, rc.map.traffic[0]) != 3) { std::printf("FAIL: runway collision, traffic landing on our runway\n"); ++failures; }
+                    rc.map.traffic[0].hdg = 90;   // (going away from it: none)
+                    if (trafficThreat(rc.map, rc.map.traffic[0]) == 3) { std::printf("FAIL: runway collision, traffic leaving\n"); ++failures; }
+                    rc.map.lon = -86.30; rc.map.onGround = false; rc.map.aglFt = 150; rc.map.altFt = 950; rc.map.vsFpm = -700; rc.map.gsKt = 140;
+                    rc.map.traffic = {{41.70, -86.32, 800, 90, 0, 0, true, "N3RWY", "C172"}};
+                    if (trafficThreat(rc.map, rc.map.traffic[0]) != 3) { std::printf("FAIL: runway collision, landing on an occupied runway\n"); ++failures; }
+                }
+                shot(ra, APP_MAP, "map_traffic_ra");
+                // the map's menus: Navigation, then Traffic (its source, range and height); the night side of the day; no map under it
+                tap(mp, 60, 74 + 46 + 15); shot(mp, APP_MAP, "map_menu_navigation");
+                tap(mp, 60, 74 + 46 + 36 + 15); shot(mp, APP_MAP, "map_menu_traffic");
+                tap(mp, 700, 300);
+                { SimState dn = mp; dn.map.utc = 1795060800LL; settings().mapDaylight = true; settings().mapSource = 2; for (int k = 0; k < 6; ++k) mapCommand(1);
+                  shot(dn, APP_MAP, "map_daylight_nomap"); for (int k = 0; k < 6; ++k) mapCommand(0); settings().mapDaylight = false; settings().mapSource = 0; }
+            }
+            settings().mapAirports = true;
+        }
+        {   // power: the button by the clock fades the tablet to black; a tap anywhere starts it again (logo, loading bar, then home)
+            auto tap = [&](float x, float y) {
+                const bool downs[4] = {false, true, false, false};
+                for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                    ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); }
+            };
+            openApp(APP_HOME);
+            tap(16, 14);   // the power button
+            shot(t, APP_HOME, "power_off");
+            tap(400, 300);   // anywhere: it starts
+            shot(t, APP_HOME, "power_boot");
+            shot(t, APP_HOME, "power_wake");
+            if (powerState() != 4) { std::printf("FAIL: waking (%d)\n", powerState()); ++failures; }
+            shot(t, APP_HOME, "power_on");
+            if (powerState() != 0) { std::printf("FAIL: on again (%d)\n", powerState()); ++failures; }
+        }
+        {   // every provider on the home screen: the services' own icons
+            Settings keep = settings();
+            settings().showNavigraph = settings().showVatsim = settings().showSkyvector = settings().showForeflight = settings().showLive = true;
+            shot(t, APP_HOME, "home_all_apps");
+            { SimState tl = t; tl.toliss = true; tl.ground.toliss = true; shot(tl, APP_HOME, "home_all_apps_toliss");   // (Cabin lit)
+              // the Cabin icon (third row, second place): greyed outside a ToLiss, it takes no press; in a ToLiss it opens
+              auto tapAt = [&](const SimState& st2, float x, float y) { const bool downs[8] = {false, false, true, true, false, false, false, false};
+                  for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                      ImGui::NewFrame(); Actions act; build(fonts, st2, 800, kLogicalH, act); ImGui::Render(); } };
+              openApp(APP_HOME); tapAt(t, 192, 275);
+              if (currentApp() != APP_HOME) { std::printf("FAIL: the greyed Cabin icon opened (%d)\n", currentApp()); ++failures; }
+              openApp(APP_HOME); tapAt(tl, 192, 275);
+              if (currentApp() != APP_CABIN) { std::printf("FAIL: the Cabin icon in a ToLiss (%d)\n", currentApp()); ++failures; }
+              openApp(APP_HOME); }
+            settings() = keep;
+        }
+        SimState g_previewState;
+        {   // the Flight Plan page with a plan
+            SimState fp = t;
+            FlightPlan& p = fp.plan;
+            p.loaded = true; p.callsign = "AAL1234"; p.aircraft = "A321"; p.registration = "N123AA"; p.units = "lbs"; p.importedAt = "05:12Z";
+            p.origin = "KSBN"; p.originName = "South Bend Intl"; p.originRunway = "27"; p.dest = "KORD"; p.destName = "Chicago O'Hare Intl"; p.destRunway = "28C"; p.alternate = "KMDW";
+            p.ofpOriginRunway = "27"; p.ofpDestRunway = "28C"; p.ofpStar = "WATSN4";
+            p.route = "GIJ DCT PMM DCT OBK"; p.sid = ""; p.star = "WATSN4"; p.cruise = "FL240"; p.distanceNm = "92"; p.ete = "38 min"; p.costIndex = "30"; p.avgWind = "head 22 kt";
+            p.blockFuel = "9800"; p.tripFuel = "4200"; p.reserveFuel = "2900"; p.altnFuel = "1600"; p.taxiFuel = "600"; p.extraFuel = "500"; p.zfw = "141200"; p.tow = "150400"; p.ldw = "146200";
+            p.pdfUrl = "https://www.simbrief.com/ofp/flightplans/KSBNKORD.pdf";
+            const char* ids[] = {"KSBN", "GIJ", "PMM", "OBK", "WATSN", "KORD"};
+            for (int i = 0; i < 6; ++i) { FlightPlan::Leg l; l.ident = ids[i]; l.airway = i == 4 ? "WATSN4" : ""; l.alt = i == 0 || i == 5 ? "" : "FL240"; l.legNm = std::to_string(10 + i * 7); l.totalTime = "0:" + std::to_string(10 + i * 5); fp.plan.legs.push_back(l); }
+            settings().simbriefUser = "alpineaviation";
+            for (auto& l : fp.plan.legs) if (l.ident == "WATSN") l.cross = "between 10000 and 12000, 250 kt";   // (a made-up one: how it shows)
+            {   // the legs' tracks, headings and winds (the first, the departure, has none)
+                const int trk[6] = {-1, 262, 271, 248, 239, 225}, hdg[6] = {-1, 255, 266, 241, 236, 225}, wd[6] = {-1, 210, 220, 205, 215, -1}, wk[6] = {-1, 38, 42, 35, 20, -1};
+                for (int i = 0; i < 6; ++i) { auto& l = fp.plan.legs[i]; l.trkMag = trk[i]; l.hdgMag = hdg[i]; l.windDir = wd[i]; l.windKt = wk[i]; l.tasKt = i ? 440 : -1; l.gsKt = i ? 412 - i * 3 : -1; }
+            }
+            shot(fp, APP_ROUTES, "flightplan");
+            {   // the navlog's Headings: tapped at the card's top right, track, heading, the wind's correction and the wind
+                if (settings().navlogHeadings) { std::printf("FAIL: the navlog shows times at first\n"); ++failures; }
+                auto tapFp = [&](float cx, float cy) { for (int k = 0; k < 6; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(cx, cy); io.AddMouseButtonEvent(0, k == 2 || k == 3);
+                    ImGui::NewFrame(); Actions act; build(fonts, fp, 800, kLogicalH, act); ImGui::Render(); } };
+                openApp(APP_ROUTES); tapFp(740, 148);
+                if (!settings().navlogHeadings) { std::printf("FAIL: the navlog's Headings bubble\n"); ++failures; }
+                shot(fp, APP_ROUTES, "flightplan_headings");
+                if (navlogCorrection(fp.plan.legs[1]) != "L7" || navlogCorrection(fp.plan.legs[4]) != "L3" || navlogCorrection(fp.plan.legs[5]) != "0" || navlogCorrection(fp.plan.legs[0]) != "-" || navlogWind(fp.plan.legs[2]) != "220/42" || navlogDegrees(fp.plan.legs[1].hdgMag) != "255")
+                    { std::printf("FAIL: the navlog's headings read (%s %s %s %s)\n", navlogCorrection(fp.plan.legs[1]).c_str(), navlogCorrection(fp.plan.legs[4]).c_str(), navlogWind(fp.plan.legs[2]).c_str(), navlogDegrees(fp.plan.legs[1].hdgMag).c_str()); ++failures; }
+                { FlightPlan::Leg w; w.trkMag = 355; w.hdgMag = 5; if (navlogCorrection(w) != "R10") { std::printf("FAIL: a correction across north (%s)\n", navlogCorrection(w).c_str()); ++failures; } }
+                openApp(APP_ROUTES); tapFp(675, 148);
+                if (settings().navlogHeadings) { std::printf("FAIL: the navlog's Times bubble\n"); ++failures; }
+            }
+            {   // Change SID / STAR: the window opened from the Route card, a runway, a SID, a transition and an approach chosen, Done
+                SimState pp = fp;
+                pp.depProcs.icao = "KSBN"; pp.depProcs.runways = {"09", "27"};
+                pp.depProcs.sids = {{"SBN2", {"09", "27"}, {"GIJ", "PMM"}}, {"ZEGN1", {"27"}, {}}, {"WAKKO3", {"09"}, {}}, {"OXI4", {}, {"OXI", "VWV"}}};
+                pp.arrProcs.icao = "KORD"; pp.arrProcs.runways = {"04R", "09L", "10C", "10L", "27R", "28C", "28R"};
+                for (const char* id : {"WATSN4", "PAITN2", "BENKY4", "FYTTE7", "TRTLL6", "VEECK5", "SHAIN2", "ERNNY7", "HALIE3", "MZV4", "KUBBS2", "SAYGE1", "JVL5", "DENNT2"})
+                    pp.arrProcs.stars.push_back({id, {}, std::string(id) == "WATSN4" ? std::vector<std::string>{"OBK", "BAE", "GRB"} : std::vector<std::string>{}});
+                pp.arrProcs.approaches = {{"I28C", {"28C"}, {}}, {"R28C", {"28C"}, {}}, {"R28CY", {"28C"}, {}}, {"I10L", {"10L"}, {}}};
+                std::vector<std::pair<int, std::string>> got;
+                auto tapPp = [&](float cx, float cy) { for (int k = 0; k < 6; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(cx, cy); io.AddMouseButtonEvent(0, k == 2 || k == 3);
+                    ImGui::NewFrame(); Actions act; build(fonts, pp, 800, kLogicalH, act); ImGui::Render();
+                    if (act.procEdit != Actions::PE_NONE) { got.push_back({act.procEdit, act.procValue}); applyProcEdit(pp.plan, act.procEdit, act.procValue, pp.depProcs, pp.arrProcs); } } };
+                openApp(APP_ROUTES); tapPp(250, 148);   // Change SID / STAR
+                for (int k = 0; k < 10; ++k) tapPp(-100, -100);
+                shot(pp, APP_ROUTES, "flightplan_procedures");
+                tapPp(365, 170);   // the departure's runway: 27 is the last (nothing), then back to 09
+                tapPp(261, 170);
+                tapPp(326, 223);   // the second SID for 09: WAKKO3 (None, SBN2, WAKKO3, OXI4)
+                tapPp(210, 223);   // SBN2 after all
+                tapPp(365, 356);   // its transition: GIJ
+                tapPp(731, 390);   // the approach: ILS 28C
+                tapPp(731, 390);   // RNAV 28C
+                for (int k = 0; k < 6; ++k) tapPp(-100, -100);
+                shot(pp, APP_ROUTES, "flightplan_procedures_changed");
+                tapPp(712, 439); tapPp(-100, -100);   // Done: the Route card with them
+                shot(pp, APP_ROUTES, "flightplan_procedures_page");
+                tapPp(250, 148); for (int k = 0; k < 10; ++k) tapPp(-100, -100);
+                std::string seq; for (const auto& g : got) seq += std::to_string(g.first) + ":" + g.second + " ";
+                if (seq != "1:09 2:WAKKO3 2:SBN2 3:GIJ 7:I28C 7:R28C " || pp.plan.originRunway != "09" || pp.plan.sid != "SBN2" || pp.plan.sidTrans != "GIJ" || pp.plan.approach != "R28C")
+                    { std::printf("FAIL: the procedures window's choices: %s\n", seq.c_str()); ++failures; }
+                tapPp(590, 439);   // Use SimBrief's
+                if (pp.plan.proceduresChanged() || pp.plan.originRunway != "27") { std::printf("FAIL: the procedures window's Use SimBrief's\n"); ++failures; }
+                tapPp(712, 439);   // Done
+                tapPp(-100, -100);
+                pp.plan.destRunway = "10L"; pp.plan.star.clear();   // (a runway whose STAR was cleared: the list for it)
+                openApp(APP_ROUTES); tapPp(250, 148); for (int k = 0; k < 10; ++k) tapPp(-100, -100);
+                shot(pp, APP_ROUTES, "flightplan_procedures_10l");
+                tapPp(712, 439);
+                if (got.size() != 7 || got.back().first != Actions::PE_RESET) { std::printf("FAIL: Done closed the window (%d edits)\n", (int)got.size()); ++failures; }
+            }
+            {   // Divert with an alternate: its choices; the alternate taken direct opens Runways And Procedures for it
+                SimState dv = fp;
+                bool alt = false, sb = false;
+                auto tapDv = [&](float cx, float cy) { for (int k = 0; k < 6; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(cx, cy); io.AddMouseButtonEvent(0, k == 2 || k == 3);
+                    ImGui::NewFrame(); Actions act; build(fonts, dv, 800, kLogicalH, act); ImGui::Render(); alt = alt || act.planDivertAlt; sb = sb || act.planDivert; } };
+                openApp(APP_ROUTES); tapDv(545, 98); tapDv(-100, -100);
+                shot(dv, APP_ROUTES, "flightplan_divert_menu");
+                tapDv(30, 400);   // (outside: closed, nothing taken)
+                tapDv(545, 98); tapDv(400, 168);
+                if (!alt || sb) { std::printf("FAIL: Divert's alternate (%d %d)\n", alt, sb); ++failures; }
+                divertToAlternate(dv.plan, true, 41.85, -87.2); dv.planOriginal = fp.plan;
+                dv.arrProcs.icao = "KMDW"; dv.arrProcs.runways = {"04R", "13C", "22L", "31C"}; dv.arrProcs.stars = {{"BENKY4", {}, {}}, {"FISSK3", {}, {"FWA"}}, {"MOTIF2", {}, {}}};
+                for (int k = 0; k < 10; ++k) tapDv(-100, -100);
+                shot(dv, APP_ROUTES, "flightplan_divert_procedures");
+                tapDv(712, 439); tapDv(-100, -100);   // Done
+                shot(dv, APP_ROUTES, "flightplan_diverted");
+            }
+            {   // on the ground at the origin: "Welcome to" it, the figures at the left
+                SimState wf = fp; wf.map.havePos = true; wf.map.onGround = true;
+                wf.map.lat = wf.plan.legs.front().lat + 0.004; wf.map.lon = wf.plan.legs.front().lon; wf.map.hdgTrue = 270;
+                shot(wf, APP_ROUTES, "flightplan_welcome");
+                {   // the aircraft at either end of the progress line stays clear of the airports' names (the Christmas sleigh too)
+                    const int keepWp = settings().wallpaper;
+                    const double ll[6][2] = {{41.7087, -86.3173}, {41.7685, -86.3186}, {42.4644, -86.1059}, {42.2206, -87.9520}, {42.05, -87.70}, {41.9786, -87.9048}};
+                    SimState wo = wf; for (int i = 0; i < 6; ++i) { wo.plan.legs[i].lat = ll[i][0]; wo.plan.legs[i].lon = ll[i][1]; }
+                    wo.map.onGround = false; wo.map.lat = ll[0][0]; wo.map.lon = ll[0][1];
+                    SimState we = wo; we.map.lat = ll[5][0]; we.map.lon = ll[5][1];
+                    shot(wo, APP_ROUTES, "progress_origin"); shot(we, APP_ROUTES, "progress_dest");
+                    setSeasonalPreview(true); settings().wallpaper = 10 + 13;
+                    shot(wo, APP_ROUTES, "progress_christmas_origin"); shot(we, APP_ROUTES, "progress_christmas_dest");
+                    setSeasonalPreview(false); settings().wallpaper = keepWp;
+                }
+            }
+            openDispatchFromPlan(); shot(fp, APP_DISPATCH, "dispatch");
+            {   // its tabs: the briefing's parts from SimBrief (weather, NOTAMs, the ATC plan, the OFP's text)
+                SimState dp = fp;
+                dp.plan.weather = {{"KSBN METAR", "KSBN 222351Z 24012KT 10SM FEW045 BKN250 08/M01 A3002 RMK AO2 SLP171"}, {"KSBN TAF", "KSBN 222320Z 2300/2324 24012G20KT P6SM SCT050\n  FM230600 26008KT P6SM BKN040"},
+                                   {"KORD METAR", "KORD 222351Z 27015G24KT 10SM BKN035 06/M02 A2998"}};
+                dp.plan.notams = {{"KSBN  A1234/26", "RWY 09R/27L CLSD 2300-1100 DLY"}, {"KORD  A0567/26", "TWY B BTN B4 AND B6 CLSD"}};
+                dp.plan.atcPlan = "(FPL-AAL1234-IS\n-A321/M-SDE2E3FGHIJ1RWXY/LB1\n-KSBN2310\n-N0450F360 DCT GIJ DCT ELX\n-KORD0052 KMDW)";
+                dp.plan.ofpText = "[ OFP ]\nAAL1234  KSBN-KORD  A321\n----------------------------------------\nFUEL       TIME   DIST\nTRIP 2140  0:42   145";
+                auto click = [&](float cx, float cy) { for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(cx, cy); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                    ImGui::NewFrame(); Actions act; build(fonts, dp, 800, kLogicalH, act); ImGui::Render(); } };
+                openDispatchFromPlan(); click(-100, -100);
+                const char* names[5] = {"dispatch_summary", "dispatch_navlog", "dispatch_weather", "dispatch_notams", "dispatch_atc"};
+                const float xs[5] = {125, 196, 268, 350, 450};   // (the tabs, left to right)
+                for (int i = 0; i < 5; ++i) { click(xs[i], 28 + 46 + 8 + 38 + 14); shot(dp, APP_DISPATCH, names[i]); }
+                {   // the navlog's Headings, and a plan without SimBrief's detailed navlog
+                    click(xs[1], 28 + 46 + 8 + 38 + 14);
+                    settings().navlogHeadings = true; shot(dp, APP_DISPATCH, "dispatch_navlog_headings");
+                    SimState nh = dp; for (auto& l : nh.plan.legs) l.trkMag = l.hdgMag = l.windDir = l.windKt = l.gsKt = -1;
+                    shot(nh, APP_DISPATCH, "dispatch_navlog_no_headings");
+                    settings().navlogHeadings = false;
+                }
+                {   // a part pressed (the weather tab: KSBN's METAR): the PDF shown, and the part found in it
+                    click(268, 28 + 46 + 8 + 38 + 14);
+                    click(300, 28 + 46 + 8 + 74 + 44);
+                    std::string found;
+                    for (int k = 0; k < 40 && found.empty(); ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.05f; io.AddMousePosEvent(-100, -100);
+                        ImGui::NewFrame(); Actions act; SimState dq = dp; dq.browser.status = 1; dq.browser.tabs = {{9, "", dp.plan.pdfUrl, false, 301}}; dq.browser.activeTab = 9; build(fonts, dq, 800, kLogicalH, act); ImGui::Render(); if (!act.webFind.empty()) found = act.webFind; }
+                    if (found != "KSBN 222351Z") { std::printf("FAIL: a part of the briefing pressed is found in its PDF (%s)\n", found.c_str()); ++failures; }
+                }
+                click(40, 28 + 46 + 8 + 38 + 14);   // back to the PDF
+            }
+            { SimState np = t; shot(np, APP_DISPATCH, "dispatch_empty"); }
+            {   // a newer plan from SimBrief, in its window before Import (the plan in use stays under it)
+                SimState pv = fp;
+                pv.planPreview = fp.plan; pv.planPreviewOpen = true; pv.planPreview.alternateName = "Chicago Midway Intl"; pv.planPreview.callsign = "AAL1235"; pv.planPreview.ofpId = "2/1";
+                pv.planPreview.dest = "KORD"; pv.planPreview.sid = "SBN2";
+                for (int k = 0; k < 25; ++k) shot(pv, APP_ROUTES, "flightplan_preview");   // (it grows in)
+                g_previewState = pv;
+            }
+            SimState empty = t;
+            shot(empty, APP_ROUTES, "flightplan_empty");
+            settings().simbriefUser.clear();
+        }
+        {   // SimBrief's answers, read and shown: answers made the way SimBrief's JSON fetcher writes them (its fields and their shapes:
+            // a list, or one object when there is only one; numbers as strings), and the odd ones (an error, cut short, the wrong
+            // types, very long, very deep). Each is read, its crossings and procedures found, imported and drawn on every page it reaches.
+            auto fixJ = [](const char* id, double la, double lo, const char* awy, const char* alt, int sec, bool proc) {
+                char b[700]; std::snprintf(b, sizeof b, "{\"ident\":\"%s\",\"name\":\"%s\",\"type\":\"wpt\",\"via_airway\":\"%s\",\"altitude_feet\":\"%s\",\"distance\":\"12\",\"time_total\":\"%d\",\"pos_lat\":\"%.6f\",\"pos_long\":\"%.6f\",\"is_sid_star\":\"%d\"}",
+                              id, id, awy, alt, sec, la, lo, proc ? 1 : 0);
+                return std::string(b);
+            };
+            std::string fixes;
+            {
+                const char* ids[] = {"KORD", "PMPKN", "TOC", "ELX", "DORET", "TOD", "KKISS", "KDTW"};
+                for (int i = 0; i < 8; ++i) fixes += (i ? "," : "") + fixJ(ids[i], 41.98 + i * 0.05, -87.90 + i * 0.6, i == 1 ? "PMPKN5" : i == 6 ? "KKISS4" : "DCT", i == 0 || i == 7 ? "668" : "32000", i * 300, i == 1 || i == 6);
+            }
+            const std::string head = R"({"fetch":{"userid":"123456","static_id":{},"status":"Success","time":"0.02"},"params":{"request_id":"987654","user_id":"123456","time_generated":"1795200000","units":"lbs","airac":"2511"},)";
+            const std::string general = R"("general":{"icao_airline":"AAL","flight_number":"1234","route":"PMPKN5 ELX DORET KKISS4","initial_altitude":"32000","route_distance":"235","avg_wind_comp":"-22","costindex":"30"},)";
+            const std::string apts = R"("origin":{"icao_code":"KORD","name":"CHICAGO O'HARE INTL","plan_rwy":"27L","notam":[{"notam_id":"A1234/26","notam_text":"RWY 09R/27L CLSD 0400-1000"},{"notam_id":"A1235/26","notam_text":"TWY B CLSD"}]},"destination":{"icao_code":"KDTW","name":"DETROIT METRO WAYNE CO","plan_rwy":"22R","notam":{"notam_id":"A0567/26","notam_text":"ILS RWY 22R GP U/S"}},)";
+            const std::string rest = R"J("atc":{"callsign":"AAL1234","flightplan_text":"(FPL-AAL1234-IS\n-A321/M-SDE2E3FGHIJ1RWXY/LB1\n-KORD2310\n-N0450F320 PMPKN5 ELX DORET KKISS4\n-KDTW0052 KCLE)"},"aircraft":{"icaocode":"A321","reg":"N123AA"},"fuel":{"plan_ramp":"14800","enroute_burn":"7200","reserve":"2900","alternate_burn":"1600","taxi":"600","extra":"500"},"times":{"est_time_enroute":"3120"},"weights":{"oew":"108000","pax_count":"180","pax_weight":"190","bag_count":"170","bag_weight":"40","freight_added":"2000","payload":"43000","est_zfw":"151000","est_tow":"165200","est_ldw":"158000","max_zfw":"166400","max_tow":"206100","max_ldw":"171500"},"weather":{"orig_metar":"KORD 222351Z 27015G24KT 10SM BKN035 06\/M02 A2998","orig_taf":"KORD 222320Z 2300\/2406 27015G25KT P6SM BKN035\n","dest_metar":["KDTW 222353Z 24010KT 10SM FEW250 08\/M01 A3002"],"altn_metar":["KCLE 222351Z 23008KT 10SM CLR 09\/00 A3001","KTOL 222352Z 24009KT 10SM CLR 08\/M01 A3002"],"altn_taf":""},"text":{"plan_html":"<div><pre>AAL1234 &amp; KORD-KDTW &lt;A321&gt; &#160;&#39; &bogus; &\n<br>line two<h2 class=\"page-break\">PAGE</h2>é😀 tail <b"},"files":{"directory":"https:\/\/www.simbrief.com\/ofp\/flightplans\/","pdf":{"name":"KORDKDTW_PDF.pdf","link":"KORDKDTW_PDF_1795200000.pdf"}}})J";
+            const std::string altObj = R"("alternate":{"icao_code":"KCLE","name":"CLEVELAND HOPKINS INTL","plan_rwy":"24R"},)";
+            const std::string altArr = R"("alternate":[{"icao_code":"KCLE","name":"CLEVELAND HOPKINS INTL","plan_rwy":"24R"},{"icao_code":"KTOL","name":"TOLEDO EXPRESS","plan_rwy":"25"}],)";
+            const std::string nav = "\"navlog\":{\"fix\":[" + fixes + "]},";
+            const std::string full = head + general + apts + altObj + nav + rest;
+            std::string many;   // 3000 fixes
+            for (int i = 0; i < 3000; ++i) many += (i ? "," : "") + fixJ(("WP" + std::to_string(i)).c_str(), 30 + i * 0.01, -120 + i * 0.02, "J94", "35000", i * 10, false);
+            std::string deep(300, '['); deep += std::string(300, ']');
+            std::string nul = full; nul.insert(nul.find("CHICAGO") + 3, std::string(1, '\0'));
+            struct Case { const char* name; std::string body; bool loaded; };
+            const std::vector<Case> cases = {
+                {"a whole plan", full, true},
+                {"one fix (an object, not a list)", head + general + apts + altObj + "\"navlog\":{\"fix\":" + fixJ("KORD", 41.98, -87.90, "DCT", "668", 0, false) + "}," + rest, true},
+                {"two alternates (a list)", head + general + apts + altArr + nav + rest, true},
+                {"no alternate, navlog, weather, text or files", head + general + apts + R"("atc":{"callsign":"AAL1"}})", true},
+                {"SimBrief's error (an unknown pilot ID)", R"({"fetch":{"userid":"1","static_id":{},"status":"Error: Unknown UserID"}})", false},
+                {"the wrong types everywhere", head + R"("general":[],"origin":{"icao_code":"KORD","plan_rwy":27,"notam":null},"destination":{"icao_code":"KDTW","plan_rwy":"","notam":"just text"},"alternate":[],"navlog":{"fix":[{"ident":5,"pos_lat":"abc","pos_long":null,"altitude_feet":true},"a string",[1,2],{}]},"weather":{"orig_metar":12,"dest_metar":[null,7,{"x":1}]},"text":{"plan_html":""},"files":{"pdf":"not an object"},"times":"x","weights":[1],"fuel":null})", true},
+                {"origin and destination as strings", head + R"("origin":"KORD","destination":"KDTW","navlog":"none"})", false},
+                {"empty runways and procedures", head + general + R"("origin":{"icao_code":"KORD","plan_rwy":""},"destination":{"icao_code":"KDTW","plan_rwy":"L"},)" + nav + rest, true},
+                {"3000 fixes", head + general + apts + "\"navlog\":{\"fix\":[" + many + "]}," + rest, true},
+                {"cut short", full.substr(0, full.size() / 2), false},
+                {"empty", std::string(), false},
+                {"not JSON (a web page)", "<html><body>Service Unavailable</body></html>", false},
+                {"nested 300 deep", deep, false},
+                {"a NUL in a name", nul, true},
+            };
+            const std::string cifp =   // a CIFP file's lines: whole ones, short ones, odd ones
+                "SID:010,5,PMPKN5,RW27L,PMPKN,K2,P,C,E   , ,   ,CF, ,ELX,K2,D, ,0150,0380,0080,0060,D,+,05000,     ,18000,-,250, , ,\n"
+                "SID:020,5,PMPKN5,,ELX,K2,D,\n"
+                "SID:\n,,,,,\n"
+                "STAR:010,2,KKISS4,ALL,KKISS,K3,E,A,E   , ,   ,IF, , , , , , , , , ,B,FL240,FL200, ,280, , ,\n"
+                "APPCH:010,A,I22R,,KKISS,K3,E,A,,,,IF\nAPPCH:020,F,I22R,,RW22R,K3,G,\nAPPCH:030,F,I,,X\n"
+                "RWY:RW22R,     ,      ,00000,00000,    ,N42123456,W083123456,     ;\nRWY:RW27L,N4,W08\nRWY:,\n";
+            auto resolve = [](const std::string& id, double, double, double& la, double& lo) { if (id.empty() || id == "X") return false; la = 42.0 + (double)(id[0] % 7) * 0.1; lo = -84.0 - (double)(id.back() % 5) * 0.1; return true; };
+            auto frames = [&](const SimState& t, int app, int n) {
+                openApp(app);
+                for (int i = 0; i < n; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.1f; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                    ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); }
+            };
+            {   // the legs' track, heading and wind: as SimBrief gives them, and the heading worked out when it gives none
+                const std::string fx = R"J({"ident":"AAA","type":"wpt","via_airway":"DCT","altitude_feet":"32000","distance":"40","time_total":"600","pos_lat":"42.0","pos_long":"-87.0","track_true":"90","track_mag":"95","heading_mag":"100","heading_true":"95","wind_dir":"180","wind_spd":"40","true_airspeed":"450","groundspeed":"448"},)J"
+                                       R"J({"ident":"BBB","type":"wpt","via_airway":"DCT","altitude_feet":"32000","distance":"40","time_total":"900","pos_lat":"42.0","pos_long":"-86.0","track_true":"90","track_mag":"95","wind_dir":"360","wind_spd":"40","true_airspeed":"400"},)J"
+                                       R"J({"ident":"CCC","type":"wpt","via_airway":"DCT","altitude_feet":"32000","distance":"40","time_total":"1200","pos_lat":"42.0","pos_long":"-85.0","track_mag":"","wind_dir":"","wind_spd":""})J";
+                const FlightPlan hp = parseSimbrief(head + general + apts + altObj + "\"navlog\":{\"fix\":[" + fx + "]}," + rest);
+                if (hp.legs.size() != 3 || hp.legs[0].trkMag != 95 || hp.legs[0].hdgMag != 100 || hp.legs[0].windDir != 180 || hp.legs[0].windKt != 40 || hp.legs[0].gsKt != 448
+                    || hp.legs[1].hdgMag != 89 || hp.legs[2].trkMag != -1 || hp.legs[2].hdgMag != -1 || hp.legs[2].windDir != -1)
+                    { std::printf("FAIL: SimBrief's tracks, headings and winds read (%zu legs; %d %d; computed %d; empty %d)\n", hp.legs.size(), hp.legs.empty() ? 0 : hp.legs[0].trkMag, hp.legs.empty() ? 0 : hp.legs[0].hdgMag, hp.legs.size() > 1 ? hp.legs[1].hdgMag : 0, hp.legs.size() > 2 ? hp.legs[2].trkMag : 0); ++failures; }
+            }
+            {   // a short direct flight, as SimBrief gives it: the airports with their positions, the navlog only TOC, TOD and the
+                // destination (the departure is never in it). The route must still run from the departure to the destination
+                const std::string d2 = head + general +
+                    R"J("origin":{"icao_code":"LIRN","name":"NAPLES","plan_rwy":"24","pos_lat":"40.884","pos_long":"14.290"},"destination":{"icao_code":"LIRF","name":"ROME","plan_rwy":"16L","pos_lat":"41.800","pos_long":"12.239"},)J"
+                    R"J("navlog":{"fix":[{"ident":"TOC","type":"ltlg","pos_lat":"41.1","pos_long":"13.9"},{"ident":"TOD","type":"ltlg","pos_lat":"41.6","pos_long":"12.6"},{"ident":"LIRF","type":"apt","via_airway":"DCT","pos_lat":"41.800","pos_long":"12.239"}]},)J" + rest;
+                FlightPlan dp = parseSimbrief(d2);
+                SimState u = t;
+                planFetched(u, dp, false);
+                Actions take; take.planAccept = true; planDecide(u, take);
+                routeWithProcedures(u.plan, {}, u.map);
+                if (!dp.loaded || dp.legs.size() != 2 || dp.legs.front().ident != "LIRN" || dp.legs.back().ident != "LIRF" || u.map.route.size() < 2)
+                    { std::printf("FAIL: a direct flight's route from SimBrief (%zu legs, %zu route points)\n", dp.legs.size(), u.map.route.size()); ++failures; }
+                // with fixes: the departure airport put first (SimBrief's navlog starts at the first fix), the destination left last
+                const std::string w2 = head + general +
+                    R"J("origin":{"icao_code":"LIRN","plan_rwy":"24","pos_lat":"40.884","pos_long":"14.290"},"destination":{"icao_code":"LIRF","plan_rwy":"16L","pos_lat":"41.800","pos_long":"12.239"},)J"
+                    R"J("navlog":{"fix":[{"ident":"PNZ","type":"vor","pos_lat":"40.9","pos_long":"13.0"},{"ident":"TOC","type":"ltlg"},{"ident":"LIRF","type":"apt","pos_lat":"41.800","pos_long":"12.239"}]},)J" + rest;
+                const FlightPlan wp = parseSimbrief(w2);
+                if (wp.legs.size() != 3 || wp.legs[0].ident != "LIRN" || wp.legs[1].ident != "PNZ" || wp.legs[2].ident != "LIRF")
+                    { std::printf("FAIL: SimBrief's departure airport put first (%zu legs)\n", wp.legs.size()); ++failures; }
+            }
+            for (const Case& c : cases) {
+                FlightPlan p = parseSimbrief(c.body);
+                if (p.loaded != c.loaded) { std::printf("FAIL: SimBrief's answer, %s: %s (%s)\n", c.name, p.loaded ? "read as a plan" : "not read", p.status.c_str()); ++failures; }
+                if (!p.loaded && p.status.empty()) { std::printf("FAIL: SimBrief's answer, %s: not read, and nothing says why\n", c.name); ++failures; }
+                addCrossings(p, [&](const std::string&) { return cifp; });
+                SimState u = t;
+                u.map.havePos = true; u.map.lat = 42.1; u.map.lon = -86.0; u.map.altFt = 32000; u.map.gsKt = 450;
+                planFetched(u, p, false);
+                Actions take; take.planAccept = true; planDecide(u, take);
+                u.map.procedures = buildProcedures(u.plan, [&](const std::string&) { return cifp; }, resolve);
+                frames(u, APP_ROUTES, 3);
+                SimState pv = t; planFetched(pv, p, false); frames(pv, APP_ROUTES, 3);   // (its window, before Import)
+                frames(u, APP_MAP, 2); frames(u, APP_HOME, 2); frames(u, APP_TIMERS, 2);
+                openDispatchFromPlan(); frames(u, APP_DISPATCH, 2);
+                for (int k = 0; k < 6; ++k) {   // each of the Dispatch tabs
+                    const float xs[6] = {40, 125, 196, 268, 350, 450};
+                    for (int q = 0; q < 4; ++q) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(xs[k], 28 + 46 + 8 + 38 + 14); io.AddMouseButtonEvent(0, q == 1 || q == 2);
+                        ImGui::NewFrame(); Actions act; build(fonts, u, 800, kLogicalH, act); ImGui::Render(); }
+                }
+                if (std::string(c.name) == "a whole plan") {
+                    if (p.origin != "KORD" || p.dest != "KDTW" || p.alternate != "KCLE" || p.legs.size() != 6 || p.weather.size() != 5 || p.notams.size() != 3 || p.sid != "PMPKN5" || p.star != "KKISS4" || p.pdfUrl.find("KORDKDTW_PDF") == std::string::npos)
+                        { std::printf("FAIL: a whole SimBrief plan read wrongly (%s-%s alt %s, %zu legs, %zu weather, %zu NOTAMs, SID %s, STAR %s)\n", p.origin.c_str(), p.dest.c_str(), p.alternate.c_str(), p.legs.size(), p.weather.size(), p.notams.size(), p.sid.c_str(), p.star.c_str()); ++failures; }
+                    shot(u, APP_ROUTES, "flightplan_simbrief_json");
+                }
+                if (std::string(c.name) == "SimBrief's error (an unknown pilot ID)" && p.status.find("Unknown UserID") == std::string::npos) { std::printf("FAIL: SimBrief's error is not passed on (%s)\n", p.status.c_str()); ++failures; }
+            }
+        }
+        {   // Settings: Display and Data
+            auto tap = [&](const SimState& st, float x, float y) {
+                const bool downs[4] = {false, true, false, false};
+                for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                    ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); }
+            };
+            SimState st = t;
+            st.autoDimLevel = 0.62f;
+            st.dataInfo = {{"Airports", "38114 in X-Plane's scenery (custom first)"}, {"Navaids", "Custom Data (your AIRAC, e.g. Navigraph's)"}, {"Airport facts", "OurAirports, kept a month"},
+                           {"Map tiles", "OpenStreetMap / Esri, kept a month in Output/XPTablet/tiles"}};
+            openApp(APP_SETTINGS);
+            tap(st, 80, 154);   // Display
+            settings().autoDim = true;
+            shot(st, APP_SETTINGS, "settings_display");
+            {   // a tab chosen: the sidebar stays as it is through the switch (only the tab's content fades in; faded with it,
+                // the sidebar's icons flickered, 2026-11-26)
+                auto fr = [&](float x, float y, bool d, Canvas* cv) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                    ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b);
+                    if (cv) raster(*cv, b, tex, tw, th, scale); };
+                auto iconAt = [&](const Canvas& cv) {   // the Credits icon's tile (orange), in the sidebar's bottom row
+                    const int px = (int)(38 * scale), py = (int)((kLogicalH - 12 - 50 + 12) * scale);
+                    return cv.rgb[((size_t)py * cv.w + px) * 3];
+                };
+                Canvas before((int)(800 * scale), (int)(kLogicalH * scale)), during((int)(800 * scale), (int)(kLogicalH * scale));
+                fr(80, 238, false, &before);            // (settled on Display)
+                fr(80, 238, true, nullptr); fr(80, 238, false, nullptr);   // Media chosen
+                fr(80, 238, false, &during);            // the first frames of its fade
+                if (std::fabs(iconAt(before) - iconAt(during)) > 0.02f) { std::printf("FAIL: the Settings sidebar fades when a tab is chosen (%.3f, %.3f)\n", iconAt(before), iconAt(during)); ++failures; }
+                tap(st, 80, 154);   // back to Display
+                for (int k = 0; k < 12; ++k) fr(-100, -100, false, nullptr);
+            }
+            {   // Theme-Colored Apps: the home screen's own apps in the theme's colours (brand logos as they are)
+                settings().themedIcons = true;
+                shot(st, APP_HOME, "home_themed_icons");
+                settings().themedIcons = false;
+                openApp(APP_SETTINGS);
+            }
+            {   // the seasonal themes: each on its own dates (2026: Presidents' Feb 16, Easter Apr 5, Memorial May 25, Labor Sep 7,
+                // Thanksgiving Nov 26); all of them offered in the emulator
+                struct D { int k, y, m, d; bool on; };
+                const D ds[] = {{0, 2026, 12, 31, true}, {0, 2027, 1, 2, true}, {0, 2027, 1, 3, false}, {1, 2026, 1, 19, false},
+                    {2, 2026, 2, 14, true}, {2, 2026, 2, 15, false}, {3, 2026, 2, 16, true}, {4, 2026, 3, 17, true}, {5, 2026, 4, 5, true}, {5, 2026, 3, 29, true},
+                    {5, 2026, 4, 7, false}, {6, 2026, 5, 25, true}, {6, 2026, 5, 22, false}, {7, 2026, 6, 19, false}, {8, 2026, 7, 4, true}, {9, 2026, 9, 7, true},
+                    {9, 2026, 9, 8, false}, {10, 2026, 10, 31, true}, {10, 2026, 11, 1, false}, {11, 2026, 11, 11, true}, {12, 2026, 11, 26, true}, {12, 2026, 11, 20, false}, {12, 2026, 11, 23, true}, {12, 2026, 11, 27, false}, {12, 2026, 11, 29, false}, {12, 2027, 11, 25, true}, {12, 2027, 11, 26, false},
+                    {13, 2026, 12, 1, false}, {13, 2026, 12, 23, false}, {13, 2026, 12, 24, true}, {13, 2026, 12, 25, true}, {13, 2026, 12, 26, false}, {14, 2026, 6, 1, true}, {14, 2026, 7, 1, false}, {15, 2026, 10, 15, true}, {15, 2026, 11, 1, false}};
+                {   // the four seasons, by the calendar's months: one is always on, never two
+                    static const D ss[] = {{16, 2027, 3, 1, true}, {16, 2027, 5, 31, true}, {16, 2027, 6, 1, false}, {17, 2027, 6, 1, true}, {17, 2027, 8, 31, true}, {17, 2027, 9, 1, false},
+                                           {18, 2026, 11, 21, true}, {18, 2026, 12, 1, false}, {19, 2026, 12, 1, true}, {19, 2027, 1, 15, true}, {19, 2027, 2, 28, true}, {19, 2027, 3, 1, false}};
+                    for (const D& d : ss) if (seasonalOnDate(d.k, d.y, d.m, d.d) != d.on) { std::printf("FAIL: %s on %d-%02d-%02d should be %s\n", seasonalName(d.k), d.y, d.m, d.d, d.on ? "on" : "off"); ++failures; }
+                    for (int m = 1; m <= 12; ++m) { int on = 0; for (int k = 16; k < 20; ++k) on += seasonalOnDate(k, 2027, m, 15) ? 1 : 0; if (on != 1) { std::printf("FAIL: exactly one season in month %d (%d)\n", m, on); ++failures; } }
+                }
+                for (const D& d : ds) if (seasonalOnDate(d.k, d.y, d.m, d.d) != d.on) { std::printf("FAIL: %s on %d-%02d-%02d should be %s\n", seasonalName(d.k), d.y, d.m, d.d, d.on ? "on" : "off"); ++failures; }
+                setSeasonalPreview(true);
+                shot(st, APP_SETTINGS, "settings_display_seasonal");
+                {   // more seasonal themes than a row holds: the round arrow under the row turns the page, and back
+                    auto pic = [&](const char* nm) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.5f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render();
+                        std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + nm); return b.size(); };
+                    const int keepW = settings().wallpaper;
+                    tap(st, 520, 310);   // (the first theme of the first page: New Year)
+                    if (settings().wallpaper != 10 + 0) { std::printf("FAIL: the seasonal row's first page starts at New Year (%d)\n", settings().wallpaper); ++failures; }
+                    tap(st, 696, 390); pic("/tablet_settings_seasonal_page2.png");
+                    tap(st, 520, 310);
+                    if (settings().wallpaper != 10 + 5) { std::printf("FAIL: the arrow under the seasonal row turns to its next page (%d)\n", settings().wallpaper); ++failures; }   // (Easter: the fifth offered)
+                    tap(st, 592, 390); tap(st, 520, 310);
+                    if (settings().wallpaper != 10 + 0) { std::printf("FAIL: the other arrow turns the seasonal row back (%d)\n", settings().wallpaper); ++failures; }
+                    settings().wallpaper = keepW;
+                }
+                const int keepWp = settings().wallpaper;
+                {   // a press that arrives together with its position (the sim not having reported the pointer there the frame before:
+                    // a slow frame rate, a click straight after a move) still opens the app, through the pointer's queue. Given
+                    // straight to Dear ImGui it is lost (the home screen's icons take a press only where the pointer already was),
+                    // which in the sim meant apps opened only after many clicks
+                    auto fr = [&]() { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.1f; pumpPointer(); ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); };
+                    auto away = [&]() { openApp(APP_HOME); queuePointer(-FLT_MAX, -FLT_MAX, 0); for (int i = 0; i < 12; ++i) fr(); };
+                    const int keepW = settings().wallpaper;
+                    settings().wallpaper = 0;
+                    away();   // a click, its press and release in separate frames, the pointer nowhere before
+                    queuePointer(159, 150, 1); fr(); fr(); queuePointer(159, 150, 0); for (int i = 0; i < 6; ++i) fr();
+                    if (currentApp() != APP_SETTINGS) { std::printf("FAIL: a press that comes with its position opens the app (%d)\n", currentApp()); ++failures; }
+                    away();   // a quick click: press and release before one frame is drawn
+                    queuePointer(159, 150, 1); queuePointer(159, 150, 0); for (int i = 0; i < 8; ++i) fr();
+                    if (currentApp() != APP_SETTINGS) { std::printf("FAIL: a press and release within one frame open the app (%d)\n", currentApp()); ++failures; }
+                    away();   // the pointer hovering there, then taken away behind the queue's back, then the click
+                    queuePointer(159, 150, -1); fr(); fr(); io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); fr(); fr();
+                    queuePointer(159, 150, 1); fr(); fr(); queuePointer(159, 150, 0); for (int i = 0; i < 6; ++i) fr();
+                    if (currentApp() != APP_SETTINGS) { std::printf("FAIL: a press after the pointer was moved elsewhere opens the app (%d)\n", currentApp()); ++failures; }
+                    away();   // a press with the pointer still moving every frame (hover reports queued behind it): not held up
+                    queuePointer(150, 150, -1); fr();
+                    queuePointer(159, 150, 1); queuePointer(160, 150, -1); fr(); queuePointer(161, 151, -1); fr(); queuePointer(160, 151, 0); queuePointer(161, 150, -1); for (int i = 0; i < 6; ++i) fr();
+                    if (currentApp() != APP_SETTINGS) { std::printf("FAIL: a click with the mouse still moving opens the app (%d)\n", currentApp()); ++failures; }
+                    if (pointerPending()) { std::printf("FAIL: the pointer's queue empties\n"); ++failures; }
+                    away();
+                    settings().wallpaper = keepW;
+                }
+                {   // every seasonal theme's background moves, slowly: after two seconds the home screen is not drawn quite the same (the
+                    // everyday themes stay still: drawn just the same); and in one
+                    // sixtieth of a second nothing moves far (no jumps: the most any point shifts is a couple of pixels)
+                    auto frame = [&](float dt) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = dt; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                        ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render();
+                        std::vector<float> v; const ImDrawData* dd = ImGui::GetDrawData();
+                        for (int n = 0; n < dd->CmdListsCount; ++n) for (const ImDrawVert& q : dd->CmdLists[n]->VtxBuffer) { v.push_back(q.pos.x); v.push_back(q.pos.y); v.push_back((float)(q.col >> 24)); }
+                        return v; };
+                    const int keepW = settings().wallpaper;
+                    openApp(APP_HOME);
+                    for (int th = 0; th < 30; ++th) {
+                        settings().wallpaper = th;
+                        for (int i = 0; i < 8; ++i) frame(0.25f);
+                        const std::vector<float> a = frame(1.0f / 60), b = frame(1.0f / 60);
+                        for (int i = 0; i < 8; ++i) frame(0.25f);
+                        const std::vector<float> c = frame(1.0f / 60);
+                        if (th == 11 || th == 17) {   // (the places of two themes taken out: one saved there goes back to an everyday theme)
+                            if (settings().wallpaper >= 10) { std::printf("FAIL: a theme taken out (%d) goes back to an everyday one\n", th); ++failures; }
+                            continue;
+                        }
+                        if (th >= 10 && a == c) { std::printf("FAIL: theme %d (%s) has a moving background\n", th, seasonalName(th - 10)); ++failures; }
+                        if (th < 10 && a != c) {   // (once more before failing: the status bar's clock may have ticked between the two)
+                            const std::vector<float> a2 = frame(1.0f / 60);
+                            for (int i = 0; i < 8; ++i) frame(0.25f);
+                            if (a2 != frame(1.0f / 60)) { std::printf("FAIL: everyday theme %d's background stays still\n", th); ++failures; }
+                        }
+                        if (a.size() == b.size()) { float worst = 0; for (size_t i = 0; i + 2 < a.size(); i += 3) worst = std::max(worst, std::max(std::fabs(a[i] - b[i]), std::fabs(a[i + 1] - b[i + 1])));
+                            if (worst > 2.5f) { std::printf("FAIL: theme %d's background moves slowly (%.1f px in a frame)\n", th, worst); ++failures; } }
+                    }
+                    settings().wallpaper = keepW;
+                }
+                for (int k = 0; k < 7; ++k) { settings().wallpaper = k; char nm[32]; std::snprintf(nm, sizeof nm, "home_theme%d", k); shot(st, APP_HOME, nm); }
+                for (int k = 0; k < 20; ++k) { if (k == 1 || k == 7) continue;   // (two places of themes taken out)
+                    settings().wallpaper = 10 + k; char nm[32]; std::snprintf(nm, sizeof nm, "home_season%02d", k); shot(st, APP_HOME, nm); }
+                settings().wallpaper = 10 + 10; shot(st, APP_HOME, "home_halloween");
+                {   // Christmas: the user's aircraft is a sleigh (the Ground page, the map, the route bar); traffic stays as it is
+                    settings().wallpaper = 10 + 13;
+                    SimState xs = st; xs.map.havePos = true; xs.map.lat = 41.70; xs.map.lon = -86.32; xs.map.hdgTrue = 60; xs.acfIcao = "A20N";
+                    shot(xs, APP_GROUND, "christmas_ground");
+                    shot(xs, APP_MAP, "christmas_map");
+                    settings().wallpaper = 10 + 10;   // Halloween: the witch on her broom
+                    shot(xs, APP_GROUND, "halloween_ground");
+                    settings().wallpaper = 10 + 12;   // Thanksgiving: a turkey
+                    shot(xs, APP_GROUND, "thanksgiving_ground");
+                    shot(xs, APP_MAP, "thanksgiving_map");
+                    settings().wallpaper = 10 + 8;    // Independence Day: a firework rocket
+                    shot(xs, APP_GROUND, "july4_ground");
+                    shot(xs, APP_ROUTES, "july4_flight_plan");
+                    auto run = [&](float secs) { for (float tt = 0; tt < secs; tt += 0.1f) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.1f; io.AddMousePosEvent(-1000, -1000);
+                        ImGui::NewFrame(); Actions act; build(fonts, xs, 800, kLogicalH, act); ImGui::Render(); } };
+                    celebrate(0); run(1.6f); shot(xs, APP_HOME, "celebrate_newyear");
+                    celebrate(1); run(2.0f); shot(xs, APP_HOME, "celebrate_christmas");
+                    // after the show: "from XPTablet" and a Dismiss button; it stays until that is pressed
+                    auto frameAt = [&](float x, float y, bool down) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.05f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, down);
+                        ImGui::NewFrame(); Actions act; build(fonts, xs, 800, kLogicalH, act); ImGui::Render(); };
+                    auto tapAt = [&](float x, float y) { frameAt(x, y, false); frameAt(x, y, true); frameAt(x, y, true); frameAt(x, y, false); frameAt(-1000, -1000, false); };
+                    run(6.5f);
+                    {   // pictured as it stands (shot() would reopen the page; the celebration is over everything anyway)
+                        io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.016f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, xs, 800, kLogicalH, act); ImGui::Render();
+                        std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_celebrate_from.png");
+                    }
+                    run(8.0f);
+                    if (!celebrationShown()) { std::printf("FAIL: the celebration stays until it is dismissed\n"); ++failures; }
+                    tapAt(400, 200);   // (a press elsewhere does nothing)
+                    if (!celebrationShown()) { std::printf("FAIL: only the Dismiss button closes the celebration\n"); ++failures; }
+                    tapAt(400, kLogicalH - 60.0f); run(0.3f);
+                    if (!celebrationShown()) { std::printf("FAIL: the celebration fades out after Dismiss, not at once\n"); ++failures; }
+                    run(1.0f);
+                    if (celebrationShown()) { std::printf("FAIL: Dismiss closes the celebration\n"); ++failures; }
+                    celebrate(0); run(0.5f); tapAt(400, kLogicalH - 60.0f); run(1.5f);
+                    if (!celebrationShown()) { std::printf("FAIL: Dismiss is not there to press before the animation is done\n"); ++failures; }
+                    run(7.0f); tapAt(400, kLogicalH - 60.0f); run(1.5f);
+                    if (celebrationShown()) { std::printf("FAIL: Dismiss closes the New Year celebration\n"); ++failures; }
+                }
+                setSeasonalPreview(false);
+                settings().wallpaper = 10 + 0; settings().wallpaperBase = 3;
+                for (int k = 0; k < 2; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); }
+                std::time_t nowT = std::time(nullptr); std::tm lt = *std::localtime(&nowT);
+                if (!seasonalOnDate(0, lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday) && settings().wallpaper != 3) { std::printf("FAIL: a seasonal theme out of season gives way to the one before (%d)\n", settings().wallpaper); ++failures; }
+                settings().wallpaper = keepWp;
+                openApp(APP_SETTINGS);
+            }
+            {   // a Custom held: its editor, with the pictures from the backgrounds folder
+                const int keepWp = settings().wallpaper;
+                SimState sb = st; sb.backgroundFiles = {"aurora.jpg", "my-livery.png"}; sb.backgroundsFolder = "E:/X-Plane 12/Resources/plugins/XPTablet/backgrounds";
+                for (int k = 0; k < 45; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(642, 205); io.AddMouseButtonEvent(0, true);
+                    ImGui::NewFrame(); Actions act; build(fonts, sb, 800, kLogicalH, act); ImGui::Render(); }
+                io.AddMouseButtonEvent(0, false);
+                shot(sb, APP_SETTINGS, "settings_custom_theme");
+                {   // its pickers: the triangle dragged (the background's strength and brightness), the ring (the accent's hue), a ready
+                    // colour pressed; a press beside the card does not close it
+                    const int before = settings().customs[0].bg;
+                    auto drag = [&](float x0, float y0, float dxs, float dys) { for (int k = 0; k < 6; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(x0 + k * dxs, y0 + k * dys); io.AddMouseButtonEvent(0, k < 5);
+                        ImGui::NewFrame(); Actions act; build(fonts, sb, 800, kLogicalH, act); ImGui::Render(); } };
+                    drag(448, 175, 6, 0);   // (the background's triangle, round its middle)
+                    if (settings().customs[0].bg == before) { std::printf("FAIL: the background's triangle can be dragged\n"); ++failures; }
+                    {   // the accent's ring, from the right round to the bottom: its hue turns, its strength and brightness stay
+                        const int acBefore = settings().customs[0].accent;
+                        float h0, s0, v0, h1, s1, v1;
+                        auto hsv = [](int c, float& h, float& s2, float& v) { ImGui::ColorConvertRGBtoHSV(((c >> 16) & 255) / 255.0f, ((c >> 8) & 255) / 255.0f, (c & 255) / 255.0f, h, s2, v); };
+                        hsv(acBefore, h0, s0, v0);
+                        drag(650 + 55, 169, -3, 9);
+                        hsv(settings().customs[0].accent, h1, s1, v1);
+                        if (settings().customs[0].accent == acBefore || std::fabs(s1 - s0) > 0.03f || std::fabs(v1 - v0) > 0.03f) { std::printf("FAIL: the accent's ring turns its hue only (%06X -> %06X)\n", acBefore, settings().customs[0].accent); ++failures; }
+                    }
+                    tap(sb, 640, 258);   // the accent's red
+                    if (settings().customs[0].accent != 0xE52B2B) { std::printf("FAIL: a ready colour under the accent picker (%06X)\n", settings().customs[0].accent); ++failures; }
+                    tap(sb, 20, 300);
+                    tap(sb, 20, 300);
+                    for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, sb, 800, kLogicalH, act); ImGui::Render(); }
+                    shot(sb, APP_SETTINGS, "settings_custom_theme_dragged");
+                }
+                {   // the accent's hex box: tapped, a code typed sets the colour; a bright one makes the text on it dark
+                    tap(sb, 660, 288);
+                    for (char ch : std::string("ffe070")) tabletKey(ch, true);
+                    for (int k = 0; k < 20; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, sb, 800, kLogicalH, act); ImGui::Render(); }
+                    if (!tabletTyping()) { std::printf("FAIL: the hex box takes typing (its keyboard comes up)\n"); ++failures; }
+                    {   // as it is while typing: the card lifted, the keyboard under it
+                        std::vector<Batch> b;
+                        for (int i = 0; i < 12; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.05f; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                            ImGui::NewFrame(); Actions act; build(fonts, sb, 800, kLogicalH, act); ImGui::Render(); b.clear(); clipDrawData(ImGui::GetDrawData(), b); }
+                        io.DeltaTime = 1.0f / 60.0f;
+                        Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_settings_custom_hex_typing.png");
+                    }
+                    if (settings().customs[0].accent != 0xFFE070) { std::printf("FAIL: a hex code typed sets the accent (%06X)\n", settings().customs[0].accent); ++failures; }
+                    shot(sb, APP_SETTINGS, "settings_custom_hex");
+                    tabletKey(13, false);
+                }
+                if (settings().wallpaper != 7) { std::printf("FAIL: holding Custom 1 chooses it (%d)\n", settings().wallpaper); ++failures; }
+                tap(sb, 710, 68);   // Done
+                settings().wallpaper = keepWp;
+            }
+            settings().autoDim = false;
+            tap(st, 80, 380);   // Data
+            settings().simbriefUser = "alpineaviation";
+            st.plan.status = "Imported KSBN to KORD at 05:12Z"; st.plan.loaded = true;
+            shot(st, APP_SETTINGS, "settings_data");
+            {   // Reset All: tapped twice, every setting back to its default, and the tablet boots
+                const Settings keepAll = settings();
+                setBattery(100);
+                Settings fresh; settings() = fresh; layoutHome(); const std::string defaults = settingsToText();
+                settings() = keepAll;
+                settings().favoriteSlots = 2; settings().wallpaper = 3; settings().notifyTcas = false; settings().localConnect = true;
+                tap(st, 80, 380);   // Data
+                bool booted = false;
+                for (float yy = 330; yy < 390 && !booted; yy += 4) {
+                    tap(st, 713, yy); tap(st, 713, yy);
+                    if (settings().favoriteSlots != 2) booted = true;
+                }
+                if (!booted) { std::printf("FAIL: Reset All (twice) did not reset\n"); ++failures; }
+                else {
+                    if (settingsToText() != defaults) { std::printf("FAIL: Reset All leaves settings that are not the defaults\n"); ++failures;
+                        const std::string now2 = settingsToText(); size_t i = 0; while (i < now2.size() && i < defaults.size() && now2[i] == defaults[i]) ++i;
+                        const size_t ls = defaults.rfind('\n', i) + 1; std::printf("  default: %s\n  now:     %s\n", defaults.substr(ls, defaults.find('\n', i) - ls).c_str(), now2.substr(ls, now2.find('\n', i) - ls).c_str()); }
+                    if (tabletPoweredOn() && currentApp() != APP_HOME) { std::printf("FAIL: Reset All goes back to the home screen\n"); ++failures; }
+                    shot(st, APP_HOME, "reset_all_boot");
+                }
+                settings() = keepAll; layoutHome();
+                for (int k = 0; k < 120 && !(tabletPoweredOn() && currentApp() == APP_HOME && k > 80); ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.1f; io.AddMousePosEvent(-1000, -1000);
+                    ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); }   // (the boot it started has finished)
+                io.DeltaTime = 1.0f / 60.0f;
+                openApp(APP_SETTINGS); tap(st, 80, 380);
+            }
+            settings().simbriefUser.clear();
+            tap(st, 80, 238);   // Media
+            settings().mediaDuck = 1; settings().duckRx = 0.35f; settings().duckTx = 0.15f;
+            {   // the output the computer volume controls (Windows): Windows' default, then each output in turn, and back
+                SimState mo = st; mo.media.supported = true; mo.media.masterVolume = 0.6f;
+                mo.media.outputs = {{"{0.0.0.00000000}.{aaa}", "Speakers (Realtek(R) Audio)"}, {"{0.0.0.00000000}.{bbb}", "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)"}};
+                settings().mediaOutput.clear();
+                auto mtap = [&](float x, float y) { for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                    ImGui::NewFrame(); Actions act; build(fonts, mo, 800, kLogicalH, act); ImGui::Render(); } };
+                shot(mo, APP_SETTINGS, "settings_media_outputs");
+                // where its arrows are: found by trying down the right column (its place follows the text above it)
+                float yArrow = -1;
+                for (float yy = 200; yy < kLogicalH - 10 && yArrow < 0; yy += 4) { mtap(800 - 18 - 15, yy); if (!settings().mediaOutput.empty()) yArrow = yy; }
+                if (settings().mediaOutput != "{0.0.0.00000000}.{aaa}") { std::printf("FAIL: the computer volume's output, next (%s)\n", settings().mediaOutput.c_str()); ++failures; }
+                else {
+                    mtap(800 - 18 - 15, yArrow);
+                    if (settings().mediaOutput != "{0.0.0.00000000}.{bbb}") { std::printf("FAIL: the computer volume's output, the second (%s)\n", settings().mediaOutput.c_str()); ++failures; }
+                    shot(mo, APP_SETTINGS, "settings_media_output_chosen");
+                    float xl = -1;   // the left arrow: at the column's left
+                    for (float xx = 400; xx < 560 && xl < 0; xx += 6) { mtap(xx, yArrow); if (settings().mediaOutput == "{0.0.0.00000000}.{aaa}") xl = xx; }
+                    if (xl < 0) { std::printf("FAIL: the computer volume's output, back\n"); ++failures; }
+                    else { mtap(xl, yArrow); if (!settings().mediaOutput.empty()) { std::printf("FAIL: the computer volume's output, back to Windows' default (%s)\n", settings().mediaOutput.c_str()); ++failures; } }
+                    settings().mediaOutput = "{gone}";   // chosen, then unplugged
+                    shot(mo, APP_SETTINGS, "settings_media_output_missing");
+                }
+                settings().mediaOutput.clear();
+                openApp(APP_SETTINGS); tap(st, 80, 238);
+            }
+            shot(st, APP_SETTINGS, "settings_media");
+            if (settingsTabShown() != 5) { std::printf("FAIL: the Media tab of Settings was not opened (%d)\n", settingsTabShown()); ++failures; }
+            {   // what lowers it: ATC heard and push-to-talk on, the microphone off (it lowered the music whenever the pilot spoke);
+                // each switched on its own, and kept
+                if (!settings().duckOnRx || settings().duckOnMic || !settings().duckOnPtt) { std::printf("FAIL: the radio's triggers by default\n"); ++failures; }
+                settings().mediaDuck = 1;
+                tap(st, 338, 322);   // My Microphone Picks Up Sound
+                tap(st, 338, 284);   // ATC Is Heard
+                if (!settings().duckOnMic || settings().duckOnRx || !settings().duckOnPtt) { std::printf("FAIL: the radio's triggers switched (%d %d %d)\n", settings().duckOnRx, settings().duckOnMic, settings().duckOnPtt); ++failures; }
+                const std::string txt = settingsToText();
+                settings().duckOnMic = false; settings().duckOnRx = true;
+                settingsFromText(txt);
+                if (!settings().duckOnMic || settings().duckOnRx) { std::printf("FAIL: the radio's triggers kept\n"); ++failures; }
+                settings().duckOnMic = false; settings().duckOnRx = true;
+                settings().mapHelipads = false; settingsFromText(settingsToText());
+                if (settings().mapHelipads) { std::printf("FAIL: Helipads kept off\n"); ++failures; }
+                settings().mapHelipads = true;
+            }
+            settings().mediaDuck = 0;
+            tap(st, 80, 196);   // Notifications
+            shot(st, APP_SETTINGS, "settings_notifications");
+            if (settingsTabShown() != 4) { std::printf("FAIL: the Notifications tab of Settings was not opened (%d)\n", settingsTabShown()); ++failures; }
+            tap(st, 80, 340);   // Accounts
+            shot(st, APP_SETTINGS, "settings_accounts");
+            {   // the SimBrief Pilot ID: a number, on a keypad; letters (typed, pasted, from the computer's keys) left out
+                settings().simbriefUser.clear();
+                const float ky = kLogicalH - (5 * 34 + 4 * 5 + 16) + 14, kx = std::floor((800 - (4 * 120 + 3 * 8)) * 0.5f);
+                auto pad = [&](int col, int row) { tap(st, kx + col * 128 + 60, ky + row * 46 + 20); };
+                auto still = [&](const char* name) {   // (as shot, without opening the page again: that would put the keys away)
+                    std::vector<Batch> b;
+                    for (int i = 0; i < 6; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 0.25f; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                        ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); b.clear(); clipDrawData(ImGui::GetDrawData(), b); }
+                    io.DeltaTime = 1.0f / 60.0f;
+                    Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_" + name + ".png");
+                };
+                tap(st, 360, 166);
+                if (!simbriefIdTyping()) { std::printf("FAIL: the SimBrief Pilot ID field does not open for typing\n"); ++failures; }
+                still("settings_accounts_keypad");
+                for (char c : std::string("a1b2")) tabletKey(c, true);
+                pasteText("ID: 34 56\n");
+                if (settings().simbriefUser != "123456") { std::printf("FAIL: the Pilot ID takes digits only (%s)\n", settings().simbriefUser.c_str()); ++failures; }
+                tabletKey(8, false); pad(0, 2);   // Delete on the computer's keys, then 7 on the keypad
+                if (settings().simbriefUser != "123457") { std::printf("FAIL: the keypad's 7 after a delete (%s)\n", settings().simbriefUser.c_str()); ++failures; }
+                pad(3, 0); pad(1, 3);   // Delete, 0
+                if (settings().simbriefUser != "123450") { std::printf("FAIL: the keypad's Delete and 0 (%s)\n", settings().simbriefUser.c_str()); ++failures; }
+                pad(3, 1); pad(2, 2);   // Clear, 9
+                if (settings().simbriefUser != "9") { std::printf("FAIL: the keypad's Clear (%s)\n", settings().simbriefUser.c_str()); ++failures; }
+                for (char c : std::string("123456789012")) tabletKey(c, true);
+                if (settings().simbriefUser.size() != 10) { std::printf("FAIL: the Pilot ID is kept to 10 digits (%zu)\n", settings().simbriefUser.size()); ++failures; }
+                pad(3, 2);   // Done
+                if (simbriefIdTyping() || tabletTyping()) { std::printf("FAIL: the keypad's Done puts it away\n"); ++failures; }
+                settings().physicalKeys = true;   // the computer's keys set: still the keypad for a number
+                tap(st, 360, 166); still("settings_accounts_keypad_physical");
+                if (!simbriefIdTyping()) { std::printf("FAIL: with the computer's keys set, the Pilot ID still opens\n"); ++failures; }
+                tabletKey(13, false); settings().physicalKeys = false;
+                settings().simbriefUser.clear();
+            }
+            {   // a C++ error caught while a page was built (plugin.cpp): ImGui put back, the page closed, the keys away, one note
+                ImGuiIO& eio = ImGui::GetIO(); eio.ConfigErrorRecoveryEnableAssert = false; eio.ConfigErrorRecoveryEnableTooltip = false;
+                ImGuiContext& eg = *ImGui::GetCurrentContext(); const int logKept = eg.DebugLogBuf.size();   // (the errors this test makes on purpose: left out of the check)
+                tap(st, 360, 166);   // (typing in a field)
+                io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                ImGuiErrorRecoveryState rs; ImGui::ErrorRecoveryStoreState(&rs);
+                try {
+                    ImGui::Begin("##thrown"); ImGui::PushID(7); ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f); ImGui::GetWindowDrawList()->ChannelsSplit(2);
+                    ImGui::BeginChild("##inner", ImVec2(100, 100));
+                    throw std::runtime_error("a test's error");
+                } catch (const std::exception&) {
+                    ImGui::ErrorRecoveryTryToRecoverState(&rs);
+                    for (ImGuiWindow* w : ImGui::GetCurrentContext()->Windows) if (w->DrawList->_Splitter._Count > 1) w->DrawList->ChannelsMerge();
+                    recoverAfterError();
+                }
+                ImGui::Render();
+                if (logKept > 0) { eg.DebugLogBuf.Buf.shrink(logKept + 1); eg.DebugLogBuf.Buf[logKept] = 0; } else eg.DebugLogBuf.clear();
+                if (currentApp() != APP_HOME || tabletTyping()) { std::printf("FAIL: after a caught error the page is closed and the keys put away\n"); ++failures; }
+                shot(st, APP_HOME, "after_caught_error");   // (frames after it: ImGui carries on as usual)
+                eio.ConfigErrorRecoveryEnableAssert = true;
+                openApp(APP_SETTINGS); tap(st, 80, 340);
+            }
+            if (settingsTabShown() != 7) { std::printf("FAIL: the Accounts tab of Settings was not opened (%d)\n", settingsTabShown()); ++failures; }
+            {   // where the host cannot serve Local Connect yet (the plugin today), Settings has no page for it: Accounts takes its place
+                SimState nl = st; nl.local.status = -2;
+                tap(nl, 80, 364); tap(nl, 80, 320);   // (Data, then Accounts: the rows 42 apart with one page fewer)
+                if (settingsTabShown() != 7) { std::printf("FAIL: without Local Connect, Accounts is in its place (%d)\n", settingsTabShown()); ++failures; }
+                shot(nl, APP_SETTINGS, "settings_no_local_connect");
+                tap(st, 80, 380);
+            }
+            tap(st, 80, 280);   // Local Connect
+            {   // on, an Android phone connected (its battery the tablet's), an iPhone paired before, an iPad asking to pair
+                SimState lc = st;
+                settings().localConnect = true;
+                lc.local.status = 2; lc.local.address = "https://192.168.1.20:8443"; lc.local.pairCode = "482913"; lc.local.pairName = "Dom's iPad";
+                LocalDevice p; p.name = "Pixel 8"; p.kind = "Android phone"; p.connected = true; p.batteryPct = 64; p.charging = true;
+                LocalDevice i; i.name = "Dom's iPhone"; i.kind = "iPhone"; i.lastSeen = "Today 14:32";
+                lc.local.devices = {p, i};
+                shot(lc, APP_SETTINGS, "settings_local_connect");
+                // the address is dots until its eye is tapped; it stays shown (a toggle, not a hold); tapped again, dots again
+                if (settingsReveal() != 0) { std::printf("FAIL: Settings' hidden fields start hidden (%u)\n", settingsReveal()); ++failures; }
+                tap(lc, 459, 278);
+                for (int k = 0; k < 12; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, lc, 800, kLogicalH, act); ImGui::Render(); }
+                if (settingsReveal() != 8u) { std::printf("FAIL: the eye shows Local Connect's address and it stays shown (%u)\n", settingsReveal()); ++failures; }
+                {   // (pictured as it stands: shot() would open Settings afresh)
+                    std::vector<Batch> b; clipDrawData(ImGui::GetDrawData(), b); Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_settings_local_connect_shown.png");
+                }
+                tap(lc, 459, 278);
+                if (settingsReveal() != 0) { std::printf("FAIL: the eye tapped again hides the address (%u)\n", settingsReveal()); ++failures; }
+                // the status bar's battery: the phone's 64 %, and back to the tablet's own once it goes
+                setBattery(37);
+                for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, lc, 800, kLogicalH, act); ImGui::Render(); }
+                const std::string t1 = settingsToText();
+                if (t1.find("battery=37\n") == std::string::npos) { std::printf("FAIL: the tablet's own battery is kept while a device's shows\n"); ++failures; }
+                lc.local.devices.clear();
+                for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, lc, 800, kLogicalH, act); ImGui::Render(); }
+                setBattery(100);
+                settings().localConnect = false;
+            }
+            tap(st, 80, 305);   // Performance: the tablet's frame rate (Local Connect's too), unused web pages, reduced memory
+            if (settingsTabShown() != 8) { std::printf("FAIL: Settings' Performance page (%d)\n", settingsTabShown()); ++failures; }
+            shot(st, APP_SETTINGS, "settings_performance");
+            if (settings().tabletFps != 30 || localRefreshRate() != 30) { std::printf("FAIL: the tablet draws 30 a second by default, Local Connect too (%d, %d)\n", settings().tabletFps, localRefreshRate()); ++failures; }
+            tap(st, 220, 127);
+            if (tabletFrameCap() != 15 || localRefreshRate() != 15) { std::printf("FAIL: Performance's 15 (%d, %d)\n", tabletFrameCap(), localRefreshRate()); ++failures; }
+            tap(st, 455, 127);
+            if (tabletFrameCap() != 0 || localRefreshRate() != 60) { std::printf("FAIL: Performance's Max: every frame, Local Connect at 60 (%d, %d)\n", tabletFrameCap(), localRefreshRate()); ++failures; }
+            tap(st, 605, 127);
+            if (settings().webCloseMin != 5) { std::printf("FAIL: Performance's web pages closed after 5 minutes (%d)\n", settings().webCloseMin); ++failures; }
+            {   // kept with the settings
+                const std::string txt = settingsToText();
+                if (txt.find("tablet_fps=0\n") == std::string::npos || txt.find("web_close_min=5\n") == std::string::npos || txt.find("local_rate") != std::string::npos) { std::printf("FAIL: Performance's settings saved\n"); ++failures; }
+                const Settings keep = settings();
+                settings() = Settings(); settingsFromText("tablet_fps=7\nweb_close_min=99\nlow_memory=1\nlocal_rate=45\n");
+                if (settings().tabletFps != 15 || settings().webCloseMin != 30 || !settings().lowMemory) { std::printf("FAIL: Performance's settings read back within their limits\n"); ++failures; }
+                settings() = keep;
+            }
+            shot(st, APP_SETTINGS, "settings_performance_set");
+            settings().tabletFps = 30; settings().webCloseMin = 0;
+            tap(st, 80, 112);   // back to General
+        }
+        {   // the status bar's clock: a tap switches Zulu and local time where the aircraft is (EST here)
+            SimState c = t;
+            c.zuluSec = 13 * 3600 + 10 * 60; c.map.havePos = true; c.map.lat = 41.70; c.map.lon = -86.30; c.map.utc = 1795308600 + 0; c.map.haveLocalOffset = true; c.map.localOffsetS = -5 * 3600;
+            settings().statusLocalTime = false;
+            openApp(APP_HOME);
+            const bool downs[4] = {false, true, false, false};
+            for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(30, 14); io.AddMouseButtonEvent(0, d);
+                ImGui::NewFrame(); Actions act; build(fonts, c, 800, kLogicalH, act); ImGui::Render(); }
+            if (!settings().statusLocalTime) { std::printf("FAIL: tapping the clock switches it to local time\n"); ++failures; }
+            shot(c, APP_HOME, "home_localtime");
+            settings().statusLocalTime = false;
+        }
+        {   // navaids, waypoints and the SimBrief route; AviTab's map commands move the map
+            SimState mp = t;
+            mp.map.havePos = true; mp.map.lat = 41.70; mp.map.lon = -86.30; mp.map.hdgTrue = 300; mp.map.utc = 1795312200;
+            mp.map.navaids = {{3, 41.705, -86.30, 111.70f, -3, "SBN", "SOUTH BEND"}, {2, 41.627, -86.312, 344, 0, "SB", "STAFFORD"},
+                              {4, 41.70, -86.29, 109.50f, 271.4f, "ISBN", "27"}, {13, 41.80, -86.05, 113.0f, 0, "GIJ", "NILES DME"}};
+            mp.map.fixes = {{41.80, -86.50, "NILES", true}, {41.62, -86.10, "HAGRT", true}, {41.71, -86.20, "RW27", false}};
+            mp.map.route = {{41.7087, -86.3173, "KSBN"}, {41.80, -86.50, "NILES"}, {41.90, -87.20, "OBK"}, {41.9786, -87.9048, "KORD"}};
+            mp.map.routeStatus = "KSBN to KORD (SimBrief)";
+            settings().mapNavaids = true; settings().mapWaypoints = true; settings().mapRoute = true; settings().mapAirports = false; settings().mapTraffic = false;
+            showOnMap(41.70, -86.30);
+            for (int k = 0; k < 4; ++k) mapCommand(1);   // zoomed out four steps
+            double la0, lo0, la1, lo1; int z0, z1; float rg0, rg1;
+            mapView(la0, lo0, z0, rg0);
+            mapCommand(4);   // pan right
+            mapView(la1, lo1, z1, rg1);
+            if (!(lo1 > lo0) || z1 != z0) { std::printf("FAIL: AviTab pan_right moves the map east (%.3f -> %.3f)\n", lo0, lo1); ++failures; }
+            mapCommand(3);
+            shot(mp, APP_MAP, "map_navaids_route");
+            {   // VATSIM's airspaces: Chicago Center online (green, its card when tapped), Indianapolis quiet
+                auto set = std::make_shared<AirspaceSet>();
+                AirspaceArea zau; zau.id = "KZAU"; zau.labelLat = 41.9; zau.labelLon = -86.9; zau.rings = {{{43.0f, -89.0f}, {43.0f, -85.8f}, {41.2f, -85.8f}, {41.2f, -89.0f}, {43.0f, -89.0f}}};
+                AirspaceArea zid; zid.id = "KZID"; zid.labelLat = 40.2; zid.labelLon = -86.0; zid.rings = {{{41.2f, -88.0f}, {41.2f, -84.0f}, {38.5f, -84.0f}, {38.5f, -88.0f}, {41.2f, -88.0f}}};
+                for (AirspaceArea* ar : {&zau, &zid}) {
+                    ar->la0 = ar->lo0 = 1e9; ar->la1 = ar->lo1 = -1e9;
+                    for (const auto& q : ar->rings[0]) { ar->la0 = std::min(ar->la0, (double)q.first); ar->la1 = std::max(ar->la1, (double)q.first); ar->lo0 = std::min(ar->lo0, (double)q.second); ar->lo1 = std::max(ar->lo1, (double)q.second); }
+                }
+                set->areas = {zau, zid};
+                set->firs = {{"KZAU", "Chicago", "CHI", "KZAU"}, {"KZID", "Indianapolis", "IND", "KZID"}};
+                SimState as = mp; as.map.airspaces = set; as.vatsimAtcHave = true;
+                as.vatsimAtc = {{"CHI_CTR", "133.200", "Chicago Center", "Chicago Center, radar services, monitor UNICOM in uncontrolled airspace", 6, "14:02Z"}};
+                settings().mapAirspaces = true; settings().mapAirports = false; settings().mapTraffic = false;
+                for (int k = 0; k < 3; ++k) mapCommand(1);   // out a little: both areas in view
+                shot(as, APP_MAP, "map_airspaces");
+                if (airspace::firFor(*set, "CHI_CTR") == nullptr || airspace::firFor(*set, "LON_S_CTR") != nullptr) { std::printf("FAIL: a center's call sign finds its FIR\n"); ++failures; }
+                for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(330, 170); io.AddMouseButtonEvent(0, k == 1);
+                    ImGui::NewFrame(); Actions act; build(fonts, as, 800, kLogicalH, act); ImGui::Render(); }
+                shot(as, APP_MAP, "map_airspace_card");
+                for (int k = 0; k < 3; ++k) mapCommand(2);
+                settings().mapAirspaces = false;
+            }
+            settings().mapAirports = true; settings().mapTraffic = true; settings().mapWaypoints = false;
+        }
+        {   // Airports: the list, and an airport with its radio, CTAF, runways and parking
+            const std::string rows =
+                "1 774 0 0 KXPT XPTablet Test Field\n1302 datum_lat 41.70000000\n1302 datum_lon -86.32000000\n"
+                "100 45.72 1 0 0.25 1 2 1 09 41.70000000 -86.33500000 0 0 3 0 0 0 27 41.70000000 -86.30500000 0 0 3 0 0 0\n"
+                "100 30.00 3 0 0.25 0 0 1 18 41.71000000 -86.32000000 0 0 1 0 0 0 36 41.69000000 -86.32000000 0 0 1 0 0 0\n"
+                "1050 128650 ATIS\n1053 121900 GND\n1054 118950 TWR\n1055 125250 SOUTH BEND APP\n"
+                "1300 41.70280000 -86.32400000 180 gate jets A1\n1300 41.70280000 -86.32300000 180 gate jets A2\n1300 41.70280000 -86.31800000 180 tie_down props GA1\n";
+            {   // parallels: 28L and 28R both for a west wind (13/31 not); an east wind, 10L and 10R
+                AptGeo pg;
+                parseAirport("1 10 0 0 KPAR Parallels\n"
+                             "100 45.72 1 0 0.25 1 2 1 10L 26.07400000 -80.16500000 0 0 3 0 0 0 28R 26.07200000 -80.13500000 0 0 3 0 0 0\n"
+                             "100 45.72 1 0 0.25 1 2 1 10R 26.06500000 -80.16000000 0 0 3 0 0 0 28L 26.06300000 -80.14000000 0 0 3 0 0 0\n"
+                             "100 30.00 1 0 0.25 0 0 1 13 26.07500000 -80.15500000 0 0 1 0 0 0 31 26.06500000 -80.14500000 0 0 1 0 0 0\n", pg);
+                const std::vector<int> w = windRunways(pg, 270, 12), e = windRunways(pg, 95, 9);
+                if (w.size() != 3 || w[0] != 1 || w[1] != 1 || w[2] != -1) { std::printf("FAIL: a west wind's runways (%d %d %d)\n", w.size() > 2 ? w[0] : 9, w.size() > 2 ? w[1] : 9, w.size() > 2 ? w[2] : 9); ++failures; }
+                if (e.size() != 3 || e[0] != 0 || e[1] != 0 || e[2] != -1) { std::printf("FAIL: an east wind's runways\n"); ++failures; }
+            }
+            auto geo = std::make_shared<AptGeo>();
+            if (!parseAirport(rows, *geo) || geo->freqs.size() != 4 || geo->elevationFt != 774 || geo->runwayInfo.size() != 2) { std::printf("FAIL: airport radio and runways (%zu freqs)\n", geo->freqs.size()); ++failures; }
+            SimState ap = t;
+            ap.map.havePos = true; ap.map.lat = 41.65; ap.map.lon = -86.40;
+            ap.airportList = {{"KXPT", 41.70, -86.32, 1, "XPTablet Test Field"}, {"KSBN", 41.7087, -86.3173, 1, "South Bend Intl"}, {"3IN6", 41.62, -86.28, 1, "Some Farm Strip"}};
+            ap.airport.icao = "KXPT"; ap.airport.found = true; ap.airport.geo = geo;
+            ap.airport.city = "South Bend"; ap.airport.region = "US-IN";
+            ap.airport.freqs = {{"ATIS", 128.650, "ATIS"}, {"Ground", 121.900, "GND"}, {"Tower", 118.950, "TWR"}, {"Approach", 125.250, "SOUTH BEND APP"}};
+            ap.airport.ctaf = {"CTAF", 118.950, "Tower frequency, the CTAF when the tower is closed"};
+            ap.metar.icao = "KXPT"; ap.metar.raw = "KXPT 180054Z 24014G22KT 10SM FEW035 BKN250 08/02 A2998 RMK AO2";
+            shot(ap, APP_AIRPORTS, "airports");
+            {   // VATSIM's controllers online there (and their headsets)
+                SimState av = ap; av.vatsimAtcHave = true;
+                av.vatsimAtc = {{av.airport.icao + "_ATIS", "135.400", "", "INFORMATION KILO 1251Z WIND 270 AT 8 VIS 10 CEILING 2500 BROKEN ILS 27 IN USE", 7},
+                                {av.airport.icao + "_TWR", "118.700", "Tower controller", "", 4}, {av.airport.icao + "_GND", "121.900", "Ground", "", 3}};
+                shot(av, APP_AIRPORTS, "airports_vatsim");
+            }
+        }
+        {   // Notes: a clearance typed in; the scratchpad with handwriting
+            notesFromText("craft0=KORD\ncraft1=ALPINE TWO, then as filed\ncraft2=5000, expect FL350 10 min after\ncraft3=125.25\ncraft4=4521\n"
+                          "stroke=0 100,200 150,260 200,200 250,260 300,200\nstroke=1 400,500 420,520 460,560 520,600 600,620\nscratch=RWY 27 HOLD SHORT B\n");
+            shot(t, APP_NOTES, "notes_clearance");
+            // the Scratchpad tab (third pill)
+            openApp(APP_NOTES);
+            const bool downs[4] = {false, true, false, false};
+            for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(12 + 2 * 128 + 60, 28 + 46 + 8 + 15); io.AddMouseButtonEvent(0, d);
+                ImGui::NewFrame(); Actions act; build(fonts, t, 800, kLogicalH, act); ImGui::Render(); }
+            shot(t, APP_NOTES, "notes_scratchpad");
+            // typing into a field on the Clearance pad
+            const std::string saved = notesToText();
+            if (saved.find("craft0=KORD") == std::string::npos || saved.find("stroke=1 400,500") == std::string::npos) { std::printf("FAIL: notes are kept\n"); ++failures; }
+        }
+        {   // Checklists (not on a ToLiss)
+            SimState c = t; c.toliss = false; c.acfIcao = "C172";
+            shot(c, APP_CHECKLISTS, "checklists_light");
+            c.acfIcao = "B738";
+            c.checklistText = "# Before start\nDoors | CLOSED\nBeacon | ON\n# Taxi\nFlaps | 5\n";
+            c.checklistSource = "From Checklists/B738.txt";
+            shot(c, APP_CHECKLISTS, "checklists_own");
+            // the abnormal and emergency procedures (an Airbus: its own set, de-icing too)
+            c.acfIcao = "A321"; c.checklistText.clear(); c.checklistSource.clear(); c.engineType = 5;
+            shot(c, APP_CHECKLISTS, "checklists_airliner_auto");
+            auto tap = [&](float x, float y) {
+                for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1);
+                    ImGui::NewFrame(); Actions act; build(fonts, c, 800, kLogicalH, act); ImGui::Render(); } };
+            tap(630, 97); shot(c, APP_CHECKLISTS, "checklists_abnormal");
+            tap(735, 97); shot(c, APP_CHECKLISTS, "checklists_emergency");
+            tap(578, 97);   // (Normal again)
+            c.acfIcao = "AT76"; c.engineType = 2; shot(c, APP_CHECKLISTS, "checklists_turboprop");
+            {   // longer than the page: 16 sections and one of 24 items, each list scrolling (the wheel, a finger), rows their full height
+                std::string txt;
+                for (int sct = 0; sct < 16; ++sct) {
+                    txt += "# Section " + std::to_string(sct + 1) + (sct == 3 ? " With A Long Name That Does Not Fit" : "") + "\n";
+                    for (int it = 0; it < (sct == 0 ? 24 : 3); ++it) txt += "Item " + std::to_string(it + 1) + " | CHECKED\n";
+                }
+                c.acfIcao = "B738"; c.engineType = 5; c.checklistText = txt; c.checklistSource = "From Checklists/B738.txt";
+                tap(-100, -100); tap(-100, -100);
+                shot(c, APP_CHECKLISTS, "checklists_long");
+                auto wheel = [&](float x, float y, float d) {
+                    for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(x, y); if (k == 0) io.AddMouseWheelEvent(0, d);
+                        ImGui::NewFrame(); Actions act; build(fonts, c, 800, kLogicalH, act); ImGui::Render(); } };
+                wheel(500, 300, -20);   // the items to their end
+                wheel(120, 300, -20);   // the sections to theirs
+                for (int k = 0; k < 4; ++k) tap(400, 170 + 38 * k);   // ticked after the scroll
+                shot(c, APP_CHECKLISTS, "checklists_long_scrolled");
+                {   // a finger's drag on the items: up again (no tick when it lifts)
+                    for (int k = 0; k < 14; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 60.0f; io.AddMousePosEvent(500, 220 + k * 18.0f); io.AddMouseButtonEvent(0, k < 13);
+                        ImGui::NewFrame(); Actions act; build(fonts, c, 800, kLogicalH, act); ImGui::Render(); }
+                }
+                shot(c, APP_CHECKLISTS, "checklists_long_dragged");
+                c.checklistText.clear(); c.checklistSource.clear();
+            }
+        }
+        {   // Documents: the folders as they are on disk (as AviTab shows its charts), every file in them, and documents open as tabs
+            SimState d = t;
+            d.docs.listed = true; d.docs.gen = 1;
+            d.docs.folders = {"E:/X-Plane 12/Output/XPTablet/Documents"};
+            d.docs.files = {{"A320 FCOM.pdf", "/x/A320 FCOM.pdf", kDocsFolderXPTablet, true, 31457280, ""}, {"Normal checklist.pdf", "/x/n.pdf", kDocsFolderXPTablet, true, 204800, "Checklists"},
+                            {"KSBN airport diagram.png", "/x/ksbn.png", kDocsFolderXPTablet, false, 880000, ""}, {"KORD 10-9.jpg", "/x/kord.jpg", kDocsFolderAviTab, false, 1200000, ""},
+                            {"ZBAA 10-9.jpg", "/x/zbaa109.jpg", kDocsFolderAviTab, false, 900000, "ZBAA"}, {"ZBAA SID 01.pdf", "/x/zbaasid.pdf", kDocsFolderAviTab, true, 400000, "ZBAA/SID"}};
+            for (int i = 0; i < 1200; ++i) {   // a country's whole AIP in one folder (2026-11-28: the list stopped part way)
+                char nm[48]; std::snprintf(nm, sizeof nm, "ZSPD-%04d.pdf", i);
+                d.docs.files.push_back({nm, std::string("/aip/") + nm, kDocsFolderAviTab, true, 100000, "China AIP/ZSPD"});
+            }
+            shot(d, APP_DOCUMENTS, "documents");
+            const float dtop = 28 + 46 + 8, row0 = dtop + 40 + 42 + 8 + 17;   // (the list's first row's middle, under the search; rows 36 apart)
+            auto dtap = [&](float x, float y) { for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                ImGui::NewFrame(); Actions act; build(fonts, d, 800, kLogicalH, act); ImGui::Render(); } };
+            auto tapGet = [&](float x, float y) { Actions got; for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                ImGui::NewFrame(); Actions act; build(fonts, d, 800, kLogicalH, act); ImGui::Render(); if (!act.docOpen.empty() || act.webTabClose || act.webTabNew) got = act; } return got; };
+            {   // the top: the two folders; XPTablet Docs: its folder (Checklists), then its files by name
+                dtap(150, row0);   // XPTablet Docs
+                shot(d, APP_DOCUMENTS, "documents_in_folder");
+                if (tapGet(150, row0 + 2 * 36).docOpen != "/x/ksbn.png") { std::printf("FAIL: Documents: a folder's files, after its folders, by name\n"); ++failures; }
+                shot(d, APP_DOCUMENTS, "documents_xptablet");
+                dtap(72, dtop + 15);   // Up
+                dtap(150, row0 + 36);  // AviTab Charts: China AIP, ZBAA, then KORD 10-9
+                if (tapGet(150, row0 + 2 * 36).docOpen != "/x/kord.jpg") { std::printf("FAIL: Documents: AviTab's charts folder\n"); ++failures; }
+                dtap(150, row0 + 36);  // ZBAA: its SID folder, then its chart
+                shot(d, APP_DOCUMENTS, "documents_folder");
+                if (tapGet(150, row0 + 36).docOpen != "/x/zbaa109.jpg") { std::printf("FAIL: Documents: a folder inside a folder\n"); ++failures; }
+                // three pictures open: three tabs; the first pressed shows it again, its x closes it
+                const float tab0 = 24 + 290, tw = std::min(180.0f, std::floor((800 - 12 - tab0 - 2 * 6) / 3.0f));
+                shot(d, APP_DOCUMENTS, "documents_tabs");
+                if (tapGet(tab0 + 40, dtop + 15).docOpen != "/x/ksbn.png") { std::printf("FAIL: Documents: a tab shows its document again\n"); ++failures; }
+                const Actions cl = tapGet(tab0 + tw - 14, dtop + 15);   // its x: closed, the next one shown
+                if (cl.docOpen != "/x/kord.jpg") { std::printf("FAIL: Documents: a tab's x closes it (%s)\n", cl.docOpen.c_str()); ++failures; }
+                dtap(72, dtop + 15); dtap(72, dtop + 15);   // up to the top
+            }
+            {   // all 1,200 charts of one folder are there: scrolled to the end, the last one opens
+                dtap(150, row0 + 36); dtap(150, row0); dtap(150, row0);   // AviTab Charts, China AIP, ZSPD
+                for (int k = 0; k < 60; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(150, 300); io.AddMouseWheelEvent(0, -40); ImGui::NewFrame(); Actions act; build(fonts, d, 800, kLogicalH, act); ImGui::Render(); }
+                std::string lastOpen;
+                for (float yy = kLogicalH - 30; yy > kLogicalH - 120 && lastOpen.empty(); yy -= 12) { const Actions q = tapGet(150, yy); if (!q.docOpen.empty()) lastOpen = q.docOpen; }
+                (void)lastOpen;   // (PDFs open in the page, not by docOpen: the row is checked by its tab below)
+                d.browser.status = 1;
+                const Actions pdf = tapGet(150, kLogicalH - 12 - 8 - 17 - 4);
+                if (!pdf.webTabNew || pdf.webTabUrl.find("ZSPD-1199.pdf") == std::string::npos) { std::printf("FAIL: Documents: the last of 1,200 charts in a folder (%s)\n", pdf.webTabUrl.c_str()); ++failures; }
+                shot(d, APP_DOCUMENTS, "documents_many");
+                d.browser.status = 0;
+            }
+            {   // the search: in the folder open and the folders inside it; at the top, everywhere
+                auto typeIn = [&](const char* txt) {
+                    dtap(150, dtop + 40 + 23);   // the search field
+                    for (const char* c = txt; *c; ++c) tabletKey(*c, true);
+                    tabletKey(13, false);
+                    for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, d, 800, kLogicalH, act); ImGui::Render(); }
+                };
+                // (a PDF's page is asked for once in 3 seconds: time moves on between them)
+                auto later = [&] { for (int k = 0; k < 5; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, d, 800, kLogicalH, act); ImGui::Render(); } io.DeltaTime = 1.0f / 30.0f; };
+                dtap(72, dtop + 15); dtap(72, dtop + 15); dtap(72, dtop + 15);   // (to the top)
+                d.browser.status = 1;
+                later();
+                typeIn("zspd 0500");
+                shot(d, APP_DOCUMENTS, "documents_search");
+                const Actions one = tapGet(150, row0);
+                if (!one.webTabNew || one.webTabUrl.find("ZSPD-0500.pdf") == std::string::npos) { std::printf("FAIL: Documents' search finds a chart deep in the folders (%s)\n", one.webTabUrl.c_str()); ++failures; }
+                dtap(285, dtop + 40 + 23);   // x: cleared
+                dtap(150, row0);   // XPTablet Docs: a search there finds nothing of AviTab's
+                typeIn("ZBAA");
+                if (tapGet(150, row0).webTabNew) { std::printf("FAIL: Documents' search keeps to the folder open\n"); ++failures; }
+                shot(d, APP_DOCUMENTS, "documents_search_none");
+                dtap(285, dtop + 40 + 23);
+                later();
+                typeIn("checklist");   // a file in a folder inside it (Checklists)
+                const Actions cl = tapGet(150, row0);
+                if (!cl.webTabNew || cl.webTabUrl.find("/x/n.pdf") == std::string::npos) { std::printf("FAIL: Documents' search looks in the folders inside the one open (%s new %d sel %d close %d open %s)\n", cl.webTabUrl.c_str(), cl.webTabNew, cl.webTabSelect, cl.webTabClose, cl.docOpen.c_str()); ++failures; }
+                dtap(72, dtop + 15);   // up: the search cleared with it
+                d.browser.status = 0;
+            }
+            {   // the list folds away and comes back
+                dtap(12 + 290 - 18, dtop + 15);
+                if (!settings().docsListHidden) { std::printf("FAIL: the Documents list does not fold away\n"); ++failures; }
+                shot(d, APP_DOCUMENTS, "documents_list_hidden");
+                dtap(30, dtop + 15);
+                if (settings().docsListHidden) { std::printf("FAIL: the Documents list does not come back\n"); ++failures; }
+            }
+            // a PDF opens in the page itself (its own browser tab, in a Documents group of its own), not in the Browser
+            d.browser.status = 1;
+            openDocuments(kDocsFolderXPTablet);
+            for (int k = 0; k < 5; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, d, 800, kLogicalH, act); ImGui::Render(); }
+            io.DeltaTime = 1.0f / 30.0f;
+            { const Actions a2 = tapGet(150, row0 + 36);   // A320 FCOM
+              Actions a3 = a2;
+              for (int k = 0; k < 2 && !a3.webTabNew; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); ImGui::NewFrame(); Actions act; build(fonts, d, 800, kLogicalH, act); ImGui::Render(); if (act.webTabNew) a3 = act; }
+              if (!a3.webTabNew || a3.webTabGroup < 310 || a3.webTabGroup > 317 || a3.webTabUrl.find("FCOM.pdf#toolbar=0") == std::string::npos || currentApp() != APP_DOCUMENTS) {
+                  std::printf("FAIL: a PDF in Documents opens in its own tab there (%d, group %d, %s, app %d)\n", a3.webTabNew ? 1 : 0, a3.webTabGroup, a3.webTabUrl.c_str(), currentApp()); ++failures; } }
+            shot(d, APP_DOCUMENTS, "documents_pdf");
+        }
+        SimState g = s; g.toliss = true; g.acfIcao = "A20N";
+        g.ground.toliss = true; g.ground.openSam = true; g.ground.jetway = 1; g.ground.paxDoors = 4; g.ground.cargoDoors = 2; g.ground.cargoDoors = 3; g.ground.deice = true; g.ground.jwDoors = 1; g.ground.slides = 1; g.ground.cabinLight = 0.4f; g.ground.cabinAuto = 0; g.ground.paxDoor[0] = 2; g.ground.paxDoor[1] = 1; g.ground.cargoDoor[0] = 2; g.ground.chocks = true; g.ground.extPower = true;
+        shot(g, APP_GROUND, "ground_toliss");
+        { SimState g2 = g; g2.acfIcao = "A21N"; g2.ground.paxDoors = 8; shot(g2, APP_GROUND, "ground_a321"); }
+        { SimState g3 = t;
+          for (const char* ty : {"A339", "C172", "MD82", "B744", "B738", "CL60", "FA8X", "CRJ9", "DH8D", "GL7T", "RFAL", "A346", "ZZZZ"}) { g3.acfIcao = ty; shot(g3, APP_GROUND, (std::string("ground_") + ty).c_str()); }
+          SimState g4 = g; g4.acfIcao = "A319"; shot(g4, APP_GROUND, "ground_a319"); g4.acfIcao = "A346"; g4.ground.paxDoors = 8; shot(g4, APP_GROUND, "ground_a346_doors"); }
+        {   // Settings, then its Credits view (the pill at the right of the title bar)
+            shot(s, APP_SETTINGS, "settings");
+            const bool downs[4] = {false, true, false, false};
+            for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(80, kLogicalH - 12 - 30); io.AddMouseButtonEvent(0, d);
+                ImGui::NewFrame(); Actions act; build(fonts, s, 800, kLogicalH, act); ImGui::Render(); }
+            std::vector<Batch> b;
+            for (int i = 0; i < 24; ++i) { io.DeltaTime = 0.05f; io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); ImGui::NewFrame(); Actions act; build(fonts, s, 800, kLogicalH, act); ImGui::Render(); b.clear(); clipDrawData(ImGui::GetDrawData(), b); }   // (the highlight has settled)
+            io.DeltaTime = 1.0f / 60.0f;
+            Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, b, tex, tw, th, scale); writePng(cv, out + "/tablet_credits.png");
+            for (bool d : downs) { io.AddMousePosEvent(80, 112); io.AddMouseButtonEvent(0, d);   // back to the settings
+                ImGui::NewFrame(); Actions act; build(fonts, s, 800, kLogicalH, act); ImGui::Render(); }
+        }
+        // the METAR search: type KBOS on the page's keys, press Search, and show an answer
+        {
+            SimState m = t;
+            openApp(APP_WEATHER);
+            auto tap = [&](float x, float y) {
+                Actions got;
+                const bool downs[4] = {false, true, false, false};
+                for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                    ImGui::NewFrame(); Actions act; build(fonts, m, 800, kLogicalH, act); ImGui::Render(); if (!act.metarSearch.empty()) got = act; }
+                return got;
+            };
+            tap(800 - 14 - 54, 28 + 9 + 14);   // the "METAR search" view
+            // the keys: rows of 10 from x = 26, each (388 - 45) / 10 wide plus 5; the rows start under the code box
+            const float kw = std::floor((416.0f - 28.0f - 45.0f) / 10.0f), ky0 = 84 + 34 + 40 + 14, kh = std::min(42.0f, std::floor((468.0f - 14.0f - ky0 - 15.0f) / 4.0f));
+            auto key = [&](char c) {
+                const char* rowsK[4] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+                for (int r = 0; r < 4; ++r) { const char* q = std::strchr(rowsK[r], c); if (!q) continue;
+                    const float x0 = 26 + (r == 2 ? (kw + 5) * 0.5f : r == 3 ? (kw + 5) : 0.0f);
+                    tap(x0 + (float)(q - rowsK[r]) * (kw + 5) + kw * 0.5f, ky0 + r * (kh + 5) + kh * 0.5f); }
+            };
+            key('K'); key('B'); key('O'); key('S');
+            const Actions r2 = tap(26 + (416 - 28) - 55, 84 + 34 + 20);
+            if (r2.metarSearch != "KBOS") { std::printf("FAIL: METAR search typed '%s'\n", r2.metarSearch.c_str()); ++failures; }
+            m.metar.icao = "KBOS"; m.metar.raw = "KBOS 180054Z 24014G22KT 7SM -RA SCT028 BKN090 12/08 A2980 RMK AO2 SLP090"; m.metar.source = "X-Plane";
+            if (settings().metarSource != 0) { std::printf("FAIL: METARs from X-Plane by default\n"); ++failures; }
+            {   // NOAA chosen above the report: the report asked for again, from there; kept in the settings
+                const Actions r3 = tap(770, 101);
+                if (settings().metarSource != 1 || r3.metarSearch != "KBOS" || settingsToText().find("metar_source=1") == std::string::npos) { std::printf("FAIL: METARs from NOAA (%d, '%s')\n", settings().metarSource, r3.metarSearch.c_str()); ++failures; }
+                settings().metarSource = 0;
+            }
+            { std::vector<Batch> bb; for (int i = 0; i < 2; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); io.AddMouseButtonEvent(0, false);
+                ImGui::NewFrame(); Actions act; build(fonts, m, 800, kLogicalH, act); ImGui::Render(); clipDrawData(ImGui::GetDrawData(), bb); }
+              Canvas cv((int)(800 * scale), (int)(kLogicalH * scale)); raster(cv, bb, tex, tw, th, scale); writePng(cv, out + "/tablet_weather_metar.png"); }
+            tap(800 - 14 - 108 - 6 - 54, 28 + 9 + 14);   // back to "At the aircraft" for the pictures that follow
+        }
+        // press Connect (jetway): the first row's button, right end of the Services card
+        auto press = [&](const SimState& st, float x, float y) {
+            Actions got;
+            const bool downs[6] = {false, false, true, true, false, false};
+            for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, d);
+                ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); if (act.ground != GA_NONE || act.planAccept || act.planDismiss || act.planImport || act.planClear) got = act; }
+            return got;
+        };
+        auto settle_ = [&](const SimState& st2) { for (int k = 0; k < 10; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, st2, 800, kLogicalH, act); ImGui::Render(); } };
+        openApp(APP_GROUND);
+        // a ToLiss: the jetway is a bubble beside door 1L, at the card's left edge
+        float jy = -1;
+        for (float yy = 90; yy < 460 && jy < 0; yy += 4) { const Actions q = press(g, 78, yy); if (q.ground == GA_JETWAY_DOOR && q.groundIndex == 0) jy = yy; }
+        if (jy < 0) { std::printf("FAIL: no Connect bubble at door 1L\n"); ++failures; }
+        // an A321 with the classic doors: a second bubble, at 2L
+        { SimState g2 = g; g2.acfIcao = "A321"; g2.ground.paxDoors = 8; g2.ground.jwDoors = 2; g2.ground.jwDocked[1] = true; g2.ground.paxDoor[2] = 2;
+          bool second = false;
+          for (float yy = 90; yy < 460 && !second; yy += 4) { const Actions q = press(g2, 78, yy); second = q.ground == GA_JETWAY_DOOR && q.groundIndex == 1; }
+          if (!second) { std::printf("FAIL: no bubble at door 2L of an A321\n"); ++failures; }
+          shot(g2, APP_GROUND, "ground_a321_jetways"); openApp(APP_GROUND); }
+        // nothing connected yet on that A321: each door its own Connect (no menu), 1L's connects 1L
+        { SimState g3 = g; g3.acfIcao = "A321"; g3.ground.paxDoors = 8; g3.ground.jwDoors = 2; g3.ground.jwDoorPax[0] = 0; g3.ground.jwDoorPax[1] = 2;
+          float cy = -1;
+          for (float yy = 90; yy < 460 && cy < 0; yy += 4) {   // 1L's Connect: pressed, its menu of jetways (no jetway action yet)
+              const Actions q = press(g3, 78, yy);
+              if (q.ground == GA_JETWAY_DOOR) { std::printf("FAIL: with two openSAM jetways, Connect must ask which\n"); ++failures; break; }
+              for (int k = 0; k < 8; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, g3, 800, kLogicalH, act); ImGui::Render(); }
+              const Actions m = press(g3, 220, yy + 18);
+              if (m.ground == GA_JETWAY_DOOR) { cy = yy; if (m.groundIndex != 0) { std::printf("FAIL: 1L's menu connects 1L (%d)\n", m.groundIndex); ++failures; } }
+              else press(g3, 470, 440);
+          }
+          if (cy < 0) { std::printf("FAIL: no jetway menu with two openSAM jetways\n"); ++failures; }
+          else {
+              press(g3, 78, cy);
+              for (int k = 0; k < 8; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, g3, 800, kLogicalH, act); ImGui::Render(); }
+              shot(g3, APP_GROUND, "ground_jetway_menu");
+              press(g3, 470, 440);
+          }
+          // openSAM gave only 1L a jetway (2L's would cross): 2L's Connect is grey, 1L's connects straight away
+          { SimState g5 = g3; g5.ground.jwReach = 1;
+            bool two = false, one = false;
+            for (float yy = 90; yy < 460; yy += 4) { const Actions q = press(g5, 78, yy); if (q.ground == GA_JETWAY_DOOR) { (q.groundIndex == 1 ? two : one) = true; } }
+            if (two) { std::printf("FAIL: 2L's Connect works though its jetway would cross\n"); ++failures; }
+            if (!one) { std::printf("FAIL: 1L's Connect with one openSAM jetway\n"); ++failures; }
+            shot(g5, APP_GROUND, "ground_jetway_cross"); openApp(APP_GROUND); }
+          // openSAM's "auto select jetways" on: no menu, Connect connects straight away (openSAM docks its jetways together)
+          { SimState g7 = g3; g7.ground.jwReach = 2; g7.ground.samAutoSelect = true;
+            bool direct = false;
+            for (float yy = 90; yy < 460 && !direct; yy += 4) { const Actions q = press(g7, 78, yy); direct = q.ground == GA_JETWAY_DOOR && q.groundIndex == 0; }
+            if (!direct) { std::printf("FAIL: with openSAM's auto select, 1L's Connect must connect without a jetway menu\n"); ++failures; }
+            for (int k = 0; k < 8; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, g7, 800, kLogicalH, act); ImGui::Render(); }
+            shot(g7, APP_GROUND, "ground_jetway_autoselect"); openApp(APP_GROUND);
+            // in tandem: 1L connected (its jetway on its way): 2L's bubble is lit too and its press disconnects both (no 2L menu)
+            g7.ground.jwWant[0] = true; g7.ground.jwWant[1] = true; g7.ground.jwMoving[0] = g7.ground.jwMoving[1] = false; g7.ground.jwDocked[0] = true;
+            for (int k = 0; k < 8; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, g7, 800, kLogicalH, act); ImGui::Render(); }
+            shot(g7, APP_GROUND, "ground_jetway_tandem");
+            bool second = false;
+            for (float yy = 460; yy > 90 && !second; yy -= 4) { const Actions q = press(g7, 78, yy); second = q.ground == GA_JETWAY_DOOR && q.groundIndex == 1; }
+            if (!second) { std::printf("FAIL: in tandem, 2L's (lit) bubble must be pressable\n"); ++failures; }
+            // Jetway Selection (Auto): opens openSAM's window, where Automatic / Manual is switched (openSAM has no command for it)
+            if (press(g7, 482, 255).ground != GA_OPENSAM_UI) { std::printf("FAIL: Jetway Selection must open openSAM's window\n"); ++failures; }
+            { SimState g8 = g7; g8.ground.samAutoSelect = false; g8.ground.jwWant[0] = g8.ground.jwWant[1] = false; g8.ground.jwDocked[0] = false;
+              for (int k = 0; k < 8; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, g8, 800, kLogicalH, act); ImGui::Render(); }
+              shot(g8, APP_GROUND, "ground_jetway_manual");
+              // Manual, openSAM waiting for its jetway to be ticked (its status says "none"): Choose opens its window, no "No Jetway"
+              g8.ground.samChoose = true; g8.ground.jetway = 0; g8.ground.jwReach = 0;
+              for (int k = 0; k < 8; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, g8, 800, kLogicalH, act); ImGui::Render(); }
+              shot(g8, APP_GROUND, "ground_jetway_manual_choose");
+              { SimState g9 = g8; g9.acfIcao = "A320"; g9.ground.jwDoors = 1; shot(g9, APP_GROUND, "ground_jetway_manual_choose_a320"); }
+              {   // openSAM's remote control (5.5): Manual, choosing; a door's Connect lists openSAM's jetways by name; the one chosen connects
+                  SimState ga = g8; ga.ground.samApi = true; ga.ground.samState = 3; ga.ground.samDoorsN = 2; ga.ground.samJws = {"Gate A12", "Gate A12 Aft", "Gate A14"};
+                  auto settle = [&](SimState& st) { for (int k = 0; k < 8; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); } };
+                  openApp(APP_GROUND); settle(ga);
+                  shot(ga, APP_GROUND, "ground_jetway_api_choose");
+                  float by = -1; int pick = -99;
+                  for (float yy = 90; yy < 460 && by < 0; yy += 4) {
+                      if (press(ga, 78, yy).ground != GA_NONE) continue;
+                      settle(ga);
+                      const Actions m = press(ga, 220, yy + 18);
+                      if (m.ground == GA_SAM_PICK) { by = yy; pick = m.groundIndex; }
+                      else { press(ga, 470, 440); settle(ga); }
+                  }
+                  if (by < 0 || pick != 0 * 64 + 1) { std::printf("FAIL: openSAM remote control: 1L's menu must choose openSAM's first jetway (%d)\n", pick); ++failures; }
+                  else {
+                      press(ga, 78, by); settle(ga); shot(ga, APP_GROUND, "ground_jetway_api_menu");
+                      // under the jetways: Both Doors (openSAM pairs them)
+                      const int both = press(ga, 220, by + 18 + 3 * 34).ground;
+                      if (both != GA_SAM_BOTH) { std::printf("FAIL: openSAM remote control: the menu's last row must be Both Doors (%d)\n", both); ++failures; press(ga, 470, 440); }
+                      settle(ga);
+                  }
+                  if (press(ga, 482, 255).ground != GA_SAM_MODE) { std::printf("FAIL: openSAM remote control: Jetway Selection must switch Auto / Manual here\n"); ++failures; }
+                  // 1L docked with openSAM's first jetway: 2L's menu has it grey (at 1L); another one connects 2L (openSAM docks both)
+                  SimState gd = ga; gd.ground.samState = 6; gd.ground.samMap[0] = 0; gd.ground.jwDocked[0] = gd.ground.jwWant[0] = true; settle(gd);
+                  int second = -99, greyed = -99;
+                  for (float yy = 90; yy < 460 && second == -99; yy += 4) {
+                      if (press(gd, 78, yy).ground != GA_NONE) continue;
+                      settle(gd);
+                      greyed = press(gd, 220, yy + 18).ground;
+                      if (greyed != GA_NONE) { press(gd, 470, 440); settle(gd); continue; }
+                      settle(gd);   // (the menu still open: the grey row does nothing)
+                      shot(gd, APP_GROUND, "ground_jetway_api_second");
+                      const Actions m = press(gd, 220, yy + 18 + 34);
+                      if (m.ground == GA_SAM_PICK) second = m.groundIndex; else { press(gd, 470, 440); settle(gd); }
+                  }
+                  if (second != 1 * 64 + 2) { std::printf("FAIL: openSAM remote control: 2L's menu (1L docked) must connect another jetway (%d)\n", second); ++failures; }
+                  // Auto, openSAM's pairing ready (CAN_DOCK): a door's Connect offers Both Doors (its tandem connect) or that door only
+                  {
+                      SimState gx = ga; gx.ground.samAutoSelect = true; gx.ground.samChoose = false; gx.ground.samState = 4; gx.ground.jwReach = 2;
+                      gx.ground.samMap[0] = 0; gx.ground.samMap[1] = 1; gx.ground.jetway = 1; settle(gx);
+                      int bothA = -99, oneA = -99;
+                      for (float yy = 90; yy < 460 && oneA == -99; yy += 4) {
+                          if (press(gx, 78, yy).ground != GA_NONE) continue;
+                          settle(gx);
+                          bothA = press(gx, 220, yy + 18).ground;
+                          if (bothA != GA_JETWAY_DOOR) { press(gx, 470, 440); settle(gx); continue; }
+                          press(gx, 78, yy); settle(gx);
+                          shot(gx, APP_GROUND, "ground_jetway_api_auto_menu");
+                          const Actions m = press(gx, 220, yy + 18 + 34);
+                          oneA = m.ground == GA_SAM_ONE ? m.groundIndex : -1;
+                      }
+                      // 1L docked alone in Auto: 2L's Connect brings both (openSAM's pairing)
+                      SimState gy = gx; gy.ground.samState = 6; gy.ground.jwReach = 1; gy.ground.samMap[1] = -1; gy.ground.jwDocked[0] = gy.ground.jwWant[0] = true; settle(gy);
+                      bool add = false;
+                      for (float yy = 90; yy < 460 && !add; yy += 4) add = press(gy, 78, yy).ground == GA_SAM_BOTH;
+                      if (!add) { std::printf("FAIL: openSAM remote control, Auto: with 1L docked alone, 2L's Connect must bring both\n"); ++failures; }
+                      if (bothA != GA_JETWAY_DOOR || oneA != 0) { std::printf("FAIL: openSAM remote control, Auto: Connect must offer Both Doors (%d) and 1L Only (%d)\n", bothA, oneA); ++failures; }
+                  }
+                  // 1L's jetway moving: 2L's Connect grey too (nothing pressed until it is there)
+                  {
+                      SimState gm = ga; gm.ground.samState = 5; gm.ground.samChoose = false; gm.ground.jetway = 1; gm.ground.jwReach = 2; gm.ground.jwMoving[0] = true; gm.ground.jwWant[0] = true; settle(gm);
+                      bool any = false;
+                      auto sends = [](const Actions& m) { return m.ground == GA_JETWAY_DOOR || m.ground == GA_SAM_PICK || m.ground == GA_SAM_BOTH || m.ground == GA_SAM_ONE; };
+                      for (float yy = 90; yy < 460 && !any; yy += 4) {
+                          any = sends(press(gm, 78, yy));
+                          if (!any) { settle(gm); any = sends(press(gm, 220, yy + 18)); settle(gm); }   // (nor a list opened to choose from)
+                      }
+                      settle(gm);
+                      if (any) { std::printf("FAIL: openSAM remote control: with a jetway moving, every door's jetway button must be grey\n"); ++failures; }
+                      if (press(gm, 482, 255).ground == GA_SAM_MODE) { std::printf("FAIL: openSAM remote control: Jetway Selection must be grey while a jetway moves\n"); ++failures; }
+                      shot(gm, APP_GROUND, "ground_jetway_api_moving");
+                  }
+                  // on its way: that door's bubble lit, "Connecting"; nothing pressed meanwhile
+                  { SimState gc = ga; gc.ground.samBusy = 1; settle(gc); shot(gc, APP_GROUND, "ground_jetway_api_connecting"); }
+                  // one jetway only: Connect connects it at once, no menu
+                  SimState gb = ga; gb.acfIcao = "A320"; gb.ground.jwDoors = 1; gb.ground.samDoorsN = 1; gb.ground.samJws = {"Gate B3"}; openApp(APP_GROUND); settle(gb);
+                  int once = -99;
+                  for (float yy = 90; yy < 460 && once == -99; yy += 4) { const Actions m = press(gb, 78, yy); if (m.ground == GA_SAM_PICK) once = m.groundIndex; }
+                  if (once != 0 * 64 + 1) { std::printf("FAIL: openSAM remote control: with one jetway, Connect connects it at once (%d)\n", once); ++failures; }
+                  openApp(APP_GROUND);
+              }
+              {   // VATSIM's data has this aircraft too: told apart by its login, the plan's callsign, or where VATSIM last had us
+                  MapState me; me.havePos = true; me.lat = 26.10; me.lon = -80.20; me.altFt = 9000; me.hdgTrue = 90; me.gsKt = 280;
+                  auto T = [](double la, double lo, float alt, float hdg, float gs, const char* cs, const char* ty) { MapState::Traffic t; t.lat = la; t.lon = lo; t.altFt = alt; t.hdg = hdg; t.gsKt = gs; t.callsign = cs; t.type = ty; return t; };
+                  const double behind2 = -80.20 - 2.0 / (60.0 * std::cos(26.10 * 3.14159265 / 180));   // 2 nm west (behind, flying east)
+                  const double ahead2 = -80.20 + 2.0 / (60.0 * std::cos(26.10 * 3.14159265 / 180));
+                  struct C { MapState::Traffic t; const char* net; const char* plan; bool me; const char* what; } cs[] = {
+                      {T(26.3, -80.6, 31000, 270, 450, "JBU2548", "A320"), "jbu2548", "", true, "our login (any position)"},
+                      {T(26.12, -80.25, 9100, 90, 280, "JBU2548", "B738"), "", "JBU2548", true, "the plan's callsign close by"},
+                      {T(28.5, -82.0, 9000, 90, 280, "JBU2548", "A320"), "", "JBU2548", false, "the plan's callsign far away"},
+                      {T(26.10, behind2, 9050, 92, 281, "N123AB", "A320/L"), "", "", true, "the same type where we were"},
+                      {T(26.10, ahead2, 9050, 92, 281, "DAL55", "A320"), "", "", false, "the same type ahead of us"},
+                      {T(26.10, behind2, 9050, 92, 281, "DAL56", "B738"), "", "", false, "another type behind us"},
+                      {T(26.10, behind2, 12000, 92, 281, "DAL57", "A320"), "", "", false, "the same type above us"},
+                      {T(26.10, behind2, 9000, 270, 281, "DAL58", "A320"), "", "", false, "the same type the other way"}};
+                  for (const C& c : cs) if (isOwnTraffic(me, c.t, c.net, c.plan, "A320") != c.me) { std::printf("FAIL: own traffic: %s\n", c.what); ++failures; }
+                  MapState gnd = me; gnd.altFt = 10; gnd.gsKt = 0; gnd.hdgTrue = 0;
+                  if (!isOwnTraffic(gnd, T(26.1004, -80.2002, 12, 270, 0, "N1", "A320"), "", "", "A320")) { std::printf("FAIL: own traffic: parked, the same type at our stand\n"); ++failures; }
+                  if (isOwnTraffic(gnd, T(26.1030, -80.2002, 12, 270, 0, "N2", "A320"), "", "", "A320")) { std::printf("FAIL: own traffic: parked, the next stand's A320\n"); ++failures; }
+              }
+              for (const char* t : {"A320", "A20N", "A319", "B738", "B39M", "CRJ9", "E75L"}) if (secondJetwayDoor(t)) { std::printf("FAIL: %s has no second jetway door\n", t); ++failures; }
+              for (const char* t : {"A321", "A21N", "B752", "B763", "B77W", "B789", "A333", "A359", "A388", "B748", "MD11"}) if (!secondJetwayDoor(t)) { std::printf("FAIL: %s has a second jetway door\n", t); ++failures; }
+              bool opens = false;
+              for (float yy = 90; yy < 460 && !opens; yy += 4) opens = press(g8, 78, yy).ground == GA_OPENSAM_UI;
+              if (!opens) { std::printf("FAIL: openSAM in Manual waiting for a jetway: Choose must open its window\n"); ++failures; } }
+            openApp(APP_GROUND); }
+          // 2L docked: in 1L's menu, jetway 2 is grey (at 2L)
+          if (cy >= 0) { SimState g6 = g3; g6.ground.jwReach = 2; g6.ground.jwDocked[1] = true;
+            press(g6, 78, cy);
+            for (int k = 0; k < 8; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, g6, 800, kLogicalH, act); ImGui::Render(); }
+            shot(g6, APP_GROUND, "ground_jetway_menu_busy");
+            const Actions m = press(g6, 220, cy + 18 + 34);
+            if (m.ground == GA_JETWAY_DOOR) { std::printf("FAIL: the jetway at 2L is pressable in 1L's menu\n"); ++failures; }
+            press(g6, 470, 440); openApp(APP_GROUND); }
+          {   // Pushback: its card in the right third of the screen, always there; X-Plane's tug, then BetterPushback's
+              auto settle = [&](const SimState& st2) { for (int k = 0; k < 10; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, st2, 800, kLogicalH, act); ImGui::Render(); } };
+              auto findAct = [&](const SimState& st2, int want, float x0 = 548, float x1 = 784) {   // (anywhere in the pushback card)
+                  for (float yy = 90; yy < 470; yy += 8) for (float xx = x0; xx <= x1; xx += 24) { const Actions q = press(st2, xx, yy); if (q.ground == want) return true; }
+                  return false;
+              };
+              SimState p1 = g3; p1.ground.chocks = true; p1.ground.parkBrake = true; p1.ground.extPower = true;
+              settle(p1);
+              if (!findAct(p1, GA_PUSH_STOP)) { std::printf("FAIL: the Pushback card's Stop (X-Plane's tug)\n"); ++failures; }
+              if (!findAct(p1, GA_PUSH_LEFT) || !findAct(p1, GA_PUSH_STRAIGHT) || !findAct(p1, GA_PUSH_RIGHT)) { std::printf("FAIL: the Pushback card's Left, Straight, Right\n"); ++failures; }
+              if (findAct(p1, GA_PUSH_STOP, 16, 520)) { std::printf("FAIL: pushback reaches into the aircraft's two thirds\n"); ++failures; }
+              settle(p1);
+              shot(p1, APP_GROUND, "ground_pushback_xp");
+              SimState p2 = g3; p2.ground.pushSource = 1; p2.ground.bpConnected = true; p2.ground.parkBrake = true; p2.ground.taxiLight = true;
+              settle(p2);
+              shot(p2, APP_GROUND, "ground_pushback_bp");
+              // (Disconnect first: a scan for Start passes over the tug's row, and its press would leave the tug "disconnecting")
+              if (!findAct(p2, GA_BP_DISCONNECT)) { std::printf("FAIL: the Pushback card's Disconnect The Tug (BetterPushback)\n"); ++failures; }
+              if (!findAct(p2, GA_BP_START)) { std::printf("FAIL: the Pushback card's Start (BetterPushback)\n"); ++failures; }
+              settle(p2);
+              {   // not connected, not pushing: Plan Route and Connect The Tug
+                  SimState p4 = g3; p4.ground.pushSource = 1;
+                  if (!findAct(p4, GA_BP_PLAN)) { std::printf("FAIL: the Pushback card's Plan Route\n"); ++failures; }
+                  if (!findAct(p4, GA_BP_CONNECT)) { std::printf("FAIL: the Pushback card's Connect The Tug\n"); ++failures; }
+                  settle(p4);
+                  SimState p5 = p4; p5.ground.bpStarted = true; p5.ground.bpConnected = true;
+                  if (!findAct(p5, GA_BP_STOP)) { std::printf("FAIL: the Pushback card's Stop (BetterPushback)\n"); ++failures; }
+                  settle(p5);
+              }
+              {   // BetterPushback 1.16 (Ground Operations): its Start is the step button; its planner only before the push begins
+                  SimState s0 = g3; s0.ground.pushSource = 1; s0.ground.bpStaged = true; s0.ground.parkBrake = true;
+                  settle(s0);
+                  shot(s0, APP_GROUND, "ground_pushback_bp16_call");
+                  if (findAct(s0, GA_BP_START) == false) { std::printf("FAIL: BetterPushback 1.16: Call The Tug (its Start)\n"); ++failures; }
+                  settle(s0);
+                  SimState s1 = s0; s1.ground.bpStarted = true; s1.ground.bpConnected = true;   // held at the nosewheel, not lifted
+                  settle(s1);
+                  shot(s1, APP_GROUND, "ground_pushback_bp16_hold");
+                  if (!findAct(s1, GA_BP_START)) { std::printf("FAIL: BetterPushback 1.16: Plan The Push in the hold (its Start)\n"); ++failures; }
+                  settle(s1);
+                  SimState s2 = s1; s2.ground.bpPlanReady = true; s2.ground.bpLifted = true;   // accepted, lifted, the brake on: Start The Push
+                  settle(s2);
+                  shot(s2, APP_GROUND, "ground_pushback_bp16_ready");
+                  if (!findAct(s2, GA_BP_RELEASE)) { std::printf("FAIL: BetterPushback 1.16: Start The Push (the brake off)\n"); ++failures; }
+                  settle(s2);
+                  SimState s3 = s2; s3.ground.parkBrake = false;   // pushing: Pause / Resume and End Push; no plan, no planner
+                  if (!findAct(s3, GA_BP_PAUSE) || !findAct(s3, GA_BP_STOP)) { std::printf("FAIL: BetterPushback 1.16: Pause and End Push while pushing\n"); ++failures; }
+                  settle(s3);
+                  if (findAct(s3, GA_BP_PLAN) || findAct(s3, GA_BP_START) || findAct(s3, GA_BP_RELEASE)) { std::printf("FAIL: BetterPushback 1.16: a plan or start while pushing\n"); ++failures; }
+                  settle(s3);
+                  // its planner (a plan before the tug) only before the push has begun: not in the hold (refused there)
+                  if (findAct(s1, GA_BP_PLAN)) { std::printf("FAIL: BetterPushback 1.16: its planner command in the hold (it refuses it)\n"); ++failures; }
+                  settle(s1);
+                  SimState s5 = g3; s5.ground.pushSource = 1; s5.ground.bpStaged = true; s5.ground.parkBrake = true;
+                  settle(s5);
+                  {   // Plan The Push before the tug: scanned from the bottom up (its row is under Call The Tug's, which would answer first)
+                      bool planned = false;
+                      for (float yy = 470; yy > 300 && !planned; yy -= 6) for (float xx = 560; xx < 660 && !planned; xx += 12) { const Actions q = press(s5, xx, yy); if (q.ground == GA_BP_PLAN) planned = true; else if (q.ground != GA_NONE) settle(s5); }
+                      if (!planned) { std::printf("FAIL: BetterPushback 1.16: Plan The Push before the tug (its planner)\n"); ++failures; }
+                  }
+                  settle(s5);
+              }
+              {   // the cabin's controls are the Cabin app's now: none left on the GSE page
+                  bool cabin = false;
+                  for (float yy = 90; yy < 470 && !cabin; yy += 8) for (float xx = 20; xx < 790 && !cabin; xx += 24) {
+                      const Actions q = press(p2, xx, yy);
+                      cabin = q.ground == GA_SLIDES_AUTO || q.ground == GA_SLIDES_ARM || q.ground == GA_CABIN_READY || q.ground == GA_CABIN_LIGHT;
+                  }
+                  if (cabin) { std::printf("FAIL: a cabin control is still on the GSE page\n"); ++failures; }
+                  settle(p2);
+              }
+          }
+          {   // a jetway docked: listed, and BetterPushback's Start and tug greyed (no action from them)
+              SimState pj = g3; pj.ground.pushSource = 1; pj.ground.jwDocked[0] = true;
+              settle_(pj);
+              bool acted = false;
+              for (float yy = 90; yy < 470 && !acted; yy += 8) for (float xx = 548; xx <= 784; xx += 24) { const Actions q = press(pj, xx, yy); if (q.ground == GA_BP_START || q.ground == GA_BP_CONNECT) acted = true; }
+              if (acted) { std::printf("FAIL: BetterPushback starts with a jetway connected\n"); ++failures; }
+              settle_(pj);
+              shot(pj, APP_GROUND, "ground_pushback_jetway");
+          }
+          {   // the tug on its way (a push started, not connected yet): yellow "Tug Connecting"
+              SimState p3 = g3; p3.ground.pushSource = 1; p3.ground.bpStarted = true; p3.ground.bpConnected = false;
+              settle_(p3);
+              shot(p3, APP_GROUND, "ground_pushback_connecting");
+          }
+          {   // the Cabin app: a ToLiss's lights, slides and Cabin Ready; greyed (its icon and its page) in any other aircraft
+              SimState c1 = g3; c1.ground.cabinLight = 0.6f; c1.ground.slides = 0;
+              openApp(APP_CABIN);
+              settle_(c1);
+              bool arm = false, ready = false, autoS = false, light = false;
+              for (float yy = 90; yy < 470; yy += 8) for (float xx = 20; xx < 790; xx += 20) {
+                  const Actions q = press(c1, xx, yy);
+                  arm = arm || q.ground == GA_SLIDES_ARM; ready = ready || q.ground == GA_CABIN_READY; autoS = autoS || q.ground == GA_SLIDES_AUTO;
+                  light = light || q.ground == GA_CABIN_LIGHT;
+              }
+              settings().cabinAuto = false;
+              if (!arm || !ready || !autoS || !light) { std::printf("FAIL: the Cabin page's controls (arm %d, ready %d, auto %d, light %d)\n", arm, ready, autoS, light); ++failures; }
+              shot(c1, APP_CABIN, "cabin_toliss");
+              { SimState c2 = c1; c2.ground.slidesAuto = true; c2.ground.slides = 1; settings().cabinAuto = true; shot(c2, APP_CABIN, "cabin_auto"); settings().cabinAuto = false; }
+              SimState c3 = c1; c3.toliss = false; c3.ground.toliss = false; c3.ground.cabinLight = -1; c3.ground.slides = -1;
+              openApp(APP_CABIN);
+              bool any = false;
+              for (float yy = 90; yy < 470 && !any; yy += 8) for (float xx = 20; xx < 790 && !any; xx += 20) { const Actions q = press(c3, xx, yy); any = q.ground != GA_NONE; }
+              if (any) { std::printf("FAIL: the Cabin page works outside a ToLiss\n"); ++failures; }
+              shot(c3, APP_CABIN, "cabin_not_toliss");
+              openApp(APP_GROUND);
+          }
+          openApp(APP_GROUND); }
+        // not a ToLiss: an airliner still gets the 1L bubble (X-Plane's own jetways, or openSAM's)
+        {   // SAM jetways and openSAM not running: the scenery read (a pack's sam.xml, its apt.dat), and the Ground page's error
+            namespace fs = std::filesystem;
+            const std::string root = "/tmp/xpt_samtest/";
+            fs::remove_all(root);
+            fs::create_directories(root + "Custom Scenery/KTST Test/Earth nav data");
+            fs::create_directories(root + "Custom Scenery/openSAM_Library");
+            fs::create_directories(root + "Resources/plugins/openSAM");
+            auto put = [](const std::string& p, const std::string& s) { FILE* f = std::fopen(p.c_str(), "wb"); std::fwrite(s.data(), 1, s.size(), f); std::fclose(f); };
+            put(root + "Custom Scenery/KTST Test/sam.xml", "<?xml version=\"1.0\"?>\n<scenery name=\"KTST\">\n <jetways>\n  <jetway name=\"A1\" latitude=\"41.700000\" longitude=\"-86.300000\" heading=\"90\"/>\n"
+                                                         "  <Jetway name='A2' Latitude='41.700500' Longitude='-86.300000'></Jetway>\n </jetways>\n</scenery>\n");
+            // (with Windows line ends, as scenery made on Windows has them: a carriage return once stopped the reading of a runway's
+            // fields from moving on, and it filled memory until X-Plane ended)
+            put(root + "Custom Scenery/KTST Test/Earth nav data/apt.dat", "I\r\n1200 Generated\r\n\r\n1 800 0 0 KTST Test Field\r\n100 45.00 1 0 0.25 1 2 1 09 41.69 -86.32 0 0 2 0 0 0 27 41.69 -86.28 0 0 2 0 0 0 \r\n"
+                                                                     "1300 41.6905 -86.31 90 gate jets Gate A1\r\n99\r\n");
+            auto ini = [&](bool libFirst) { put(root + "Custom Scenery/scenery_packs.ini", std::string("I\n1000 Version\nSCENERY\n\nSCENERY_PACK Custom Scenery/KTST Test/\n") +
+                (libFirst ? "SCENERY_PACK Custom Scenery/openSAM_Library/\nSCENERY_PACK *GLOBAL_AIRPORTS*\n" : "SCENERY_PACK *GLOBAL_AIRPORTS*\nSCENERY_PACK Custom Scenery/openSAM_Library/\n")); };
+            ini(false);
+            xpt::sam::scanNow(root);
+            xpt::sam::Install in = xpt::sam::install();
+            if (!in.scanned || !in.pluginFolder || !in.library || !in.libraryBelowGlobal || in.packs != 1 || in.jetways != 2 || in.airports != 1) {
+                std::printf("FAIL: the SAM scan reads the test scenery (plugin %d library %d below %d packs %d jetways %d airports %d)\n", in.pluginFolder, in.library, in.libraryBelowGlobal, in.packs, in.jetways, in.airports); ++failures; }
+            std::string nm;
+            if (xpt::sam::nearby(41.70003, -86.30002, &nm) != 2) { std::printf("FAIL: a SAM jetway within reach is found\n"); ++failures; }
+            if (xpt::sam::nearby(41.6905, -86.31, &nm) != 1 || nm.find("KTST") == std::string::npos) { std::printf("FAIL: an airport with SAM jetways is found (%s)\n", nm.c_str()); ++failures; }
+            if (xpt::sam::nearby(42.5, -86.3) != 0) { std::printf("FAIL: far from SAM jetways, none\n"); ++failures; }
+            ini(true);
+            xpt::sam::scanNow(root);
+            if (xpt::sam::install().libraryBelowGlobal) { std::printf("FAIL: openSAM_Library above Global Airports is seen so\n"); ++failures; }
+            fs::remove_all(root + "Resources/plugins/openSAM");
+            xpt::sam::scanNow(root);
+            if (xpt::sam::install().pluginFolder) { std::printf("FAIL: no openSAM folder in the plugins is seen so\n"); ++failures; }
+            fs::remove_all(root);
+            // the Ground page
+            SimState ts = t; ts.acfIcao = "B738"; ts.toliss = false; ts.ground.toliss = false; ts.ground.openSam = false; ts.ground.jetway = 1; ts.ground.jwDoors = 1; ts.ground.parkBrake = true;
+            ts.ground.samNear = 2; ts.ground.samProblem = 1; ts.ground.samName = "KTST";
+            shot(ts, APP_GROUND, "ground_sam_missing");
+            ts.ground.samProblem = 2; ts.ground.beacon = true;
+            shot(ts, APP_GROUND, "ground_sam_order");
+        }
+        { SimState t2 = t; t2.acfIcao = "B738"; t2.toliss = false; t2.ground.toliss = false; t2.ground.openSam = false; t2.ground.jetway = 1; t2.ground.jwDoors = 1;
+          t2.ground.parkBrake = true;
+          bool hit = false;
+          for (float yy = 90; yy < 460 && !hit; yy += 4) { const Actions q = press(t2, 78, yy); hit = q.ground == GA_JETWAY_DOOR && q.groundIndex == 0; }
+          if (!hit) { std::printf("FAIL: no 1L bubble on a B738\n"); ++failures; }
+          t2.ground.beacon = true; t2.ground.enginesRunning = true; t2.ground.parkBrake = false;
+          shot(t2, APP_GROUND, "ground_b738_limits"); openApp(APP_GROUND); }
+        // the browser before its program is up, and with the on-screen keyboard (pressed from the address bar)
+        { SimState wb = s; wb.browser.status = 0; shot(wb, APP_BROWSER, "browser_starting");
+          wb.browser.status = 1; wb.browser.url = "https://chartfox.org/";
+          wb.browser.tabs = {{1, "ChartFox - Free Flight Simulation Charts", "https://chartfox.org/", false, 0}, {2, "SimBrief Dispatch", "https://dispatch.simbrief.com/", true, 100 + APP_SIMBRIEF}, {3, "", "https://fly.volanta.app/", false, 100 + APP_LIVEMAP}};   // the Browser's, SimBrief's and Volanta's
+          wb.browser.activeTab = 1;
+          press(wb, 300, 28 + 46 + 32 + 20); shot(wb, APP_BROWSER, "browser_keyboard");
+          { SimState wc = wb; wc.clipboardHas = true; shot(wc, APP_BROWSER, "browser_keyboard_paste"); }   // (text in the clipboard: Paste over the keys)
+          {   // the bars fold and open again with the same button in the title bar
+            SimState wf = wb; openApp(APP_BROWSER);
+            press(wf, 800 - 34, 28 + 23); shot(wf, APP_BROWSER, "browser_bars_folded");
+            if (!browserBarsHidden()) { std::printf("FAIL: the title bar's button did not fold the browser bars\n"); ++failures; }
+            press(wf, 800 - 34, 28 + 23);
+            if (browserBarsHidden()) { std::printf("FAIL: the title bar's button did not open the browser bars again\n"); ++failures; }
+          }
+          {   // a device on Local Connect: Spotify greyed, and it does not open
+            SimState sl = s; LocalDevice d; d.connected = true; sl.local.devices.push_back(d);
+            shot(sl, APP_HOME, "home_local_spotify");
+            openApp(APP_SPOTIFY);
+            if (currentApp() != APP_HOME) { std::printf("FAIL: Spotify opened with a Local Connect device on\n"); ++failures; }
+            openApp(APP_HOME);
+          }
+          {   // full screen (a video): the volume and Exit Full Screen side by side in the middle at the top; Exit takes its press over the page
+            SimState fs = wb; fs.browser.fullscreen = true; fs.browser.tex = io.Fonts->TexID; fs.browser.texW = 800; fs.browser.texH = 480; fs.browser.mediaPlaying = true;
+            openApp(APP_BROWSER);
+            bool exited = false;
+            const bool downs[6] = {false, false, true, true, false, false};
+            for (bool d : downs) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(800 * 0.5f + 46, 25); io.AddMouseButtonEvent(0, d);
+                ImGui::NewFrame(); Actions act; build(fonts, fs, 800, kLogicalH, act); ImGui::Render(); if (act.webExitFullscreen) exited = true; }
+            if (!exited) { std::printf("FAIL: Exit Full Screen takes its press over the page\n"); ++failures; }
+            shot(fs, APP_BROWSER, "browser_fullscreen");
+            shot(fs, APP_MUSIC, "music_tablet_volume");
+          }
+          // a web app already open in a tab is shown again (its tab selected), not loaded over the shown page
+          { settings().showSimbrief = true; openApp(APP_SIMBRIEF);
+            Actions got;
+            for (int k = 0; k < 2; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); ImGui::NewFrame(); Actions act; build(fonts, wb, 800, kLogicalH, act); ImGui::Render(); if (act.webTabSelect || act.webTabNew || !act.webNavigate.empty()) got = act; }
+            if (got.webTabSelect != 2) { std::printf("FAIL: SimBrief's tab is shown again (%d, new %d, nav %s)\n", got.webTabSelect, got.webTabNew ? 1 : 0, got.webNavigate.c_str()); ++failures; } }
+          // a web app not open gets a tab of its own
+          { openApp(APP_SIMBRIEF); SimState w2 = wb; w2.browser.tabs.erase(w2.browser.tabs.begin() + 1);
+            Actions got;
+            for (int k = 0; k < 2; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); ImGui::NewFrame(); Actions act; build(fonts, w2, 800, kLogicalH, act); ImGui::Render(); if (act.webTabSelect || act.webTabNew || !act.webNavigate.empty()) got = act; }
+            if (!got.webTabNew || got.webTabUrl.find("simbrief") == std::string::npos || got.webTabGroup != 100 + APP_SIMBRIEF) { std::printf("FAIL: SimBrief opens in a new tab of its own group\n"); ++failures; } }
+          // the Browser's page never shows a web app's tabs: its strip has the Browser's one tab only
+          { openApp(APP_BROWSER); Actions got;
+            for (int k = 0; k < 2; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); ImGui::NewFrame(); Actions act; build(fonts, wb, 800, kLogicalH, act); ImGui::Render(); if (act.webTabSelect || act.webTabNew) got = act; }
+            if (got.webTabNew || (got.webTabSelect && got.webTabSelect != 1)) { std::printf("FAIL: the Browser keeps to its own tab (select %d, new %d)\n", got.webTabSelect, got.webTabNew ? 1 : 0); ++failures; } }
+          {   // the Media page: a long title (it slides), the media's and the computer's volumes; the pull-down from the logo
+              SimState md = t;
+              md.media.supported = true; md.media.active = true; md.media.playing = true; md.media.app = "Spotify";
+              md.media.title = "A Very Long Song Title That Does Not Fit In Its Place At All"; md.media.artist = "The Approach Controllers"; md.media.album = "Cleared To Land";
+              md.media.posSec = 83; md.media.lenSec = 241; md.media.canSeek = true; md.media.playerVolume = 0.6f; md.media.masterVolume = 0.8f;
+              md.media.artColor = IM_COL32(150, 40, 90, 255);
+              shot(md, APP_MUSIC, "media");
+              {   // lowered for the radio: the media's bar is greyed and does not take a press; the computer's still does
+                  SimState dk = md; dk.media.ducked = true; dk.media.radioRx = true; dk.media.radioSource = "xPilot"; dk.media.playerVolume = 0.15f;
+                  shot(dk, APP_MUSIC, "media_ducked");
+                  auto press = [&](const SimState& st, float x, float y) { Actions got; for (int k = 0; k < 4; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1 || k == 2);
+                      ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); if (act.mediaPlayerVol >= 0) got.mediaPlayerVol = act.mediaPlayerVol; if (act.mediaMasterVol >= 0) got.mediaMasterVol = act.mediaMasterVol; }
+                      io.AddMousePosEvent(-1000, -1000); io.AddMouseButtonEvent(0, false); ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); return got; };
+                  const Actions g1 = press(dk, 640, 338);
+                  if (g1.mediaPlayerVol >= 0) { std::printf("FAIL: the media's volume is not set while it is lowered for the radio\n"); ++failures; }
+                  const Actions g2 = press(dk, 640, 376);
+                  if (g2.mediaMasterVol < 0) { std::printf("FAIL: the computer's volume can still be set while the media is lowered\n"); ++failures; }
+                  shot(md, APP_MUSIC, "media");
+                  const Actions g3 = press(md, 640, 338);
+                  if (g3.mediaPlayerVol < 0) { std::printf("FAIL: the media's volume slider sets the player's volume\n"); ++failures; }
+              }
+              for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(400, 14); io.AddMouseButtonEvent(0, k == 1);
+                                            ImGui::NewFrame(); Actions act; build(fonts, md, 800, kLogicalH, act); ImGui::Render(); }
+              for (int k = 0; k < 40; ++k) { io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, md, 800, kLogicalH, act); ImGui::Render(); }
+              shot(md, APP_HOME, "pulldown_media");
+              for (int k = 0; k < 3; ++k) { io.AddMousePosEvent(400, 14); io.AddMouseButtonEvent(0, k == 1); ImGui::NewFrame(); Actions act; build(fonts, md, 800, kLogicalH, act); ImGui::Render(); }
+          }
+          openApp(APP_BROWSER); shot(wb, APP_BROWSER, "browser_tabs");
+          {   // the History over the page; the volume card; every tab closed: the New Tab page
+              settings().history = {{"ChartFox", "https://chartfox.org/"}, {"SkyVector Aeronautical Charts", "https://skyvector.com/"}, {"VATSIM", "https://vatsim.net/"}};
+              auto tapAt = [&](SimState& st, float x, float y) {
+                  for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(x, y); io.AddMouseButtonEvent(0, k == 1);
+                                                ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); } };
+              tapAt(wb, 800 - 89, 162); shot(wb, APP_BROWSER, "browser_history"); tapAt(wb, 800 - 89, 162);
+              tapAt(wb, 800 - 29, 126); shot(wb, APP_BROWSER, "browser_volume"); tapAt(wb, 400, 400);
+              SimState nt = wb; tapAt(nt, 182, 92); nt.browser.tabs.clear(); nt.browser.activeTab = 0; shot(nt, APP_BROWSER, "browser_newtab");
+              settings().history.clear();
+          }
+          { openApp(APP_SIMBRIEF); SimState w3 = wb; w3.browser.zoomPct = 125; shot(w3, APP_SIMBRIEF, "webapp_header"); openApp(APP_SIMBRIEF);
+            // its Home button: back to SimBrief's own start page
+            Actions got;
+            for (int k = 0; k < 3; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.AddMousePosEvent(800 - 114, 28.0f + 23.0f); io.AddMouseButtonEvent(0, k == 1);
+                                          ImGui::NewFrame(); Actions act; build(fonts, w3, 800, kLogicalH, act); ImGui::Render(); if (!act.webNavigate.empty()) got = act; }
+            if (got.webNavigate.find("dispatch.simbrief.com") == std::string::npos) { std::printf("FAIL: the web app Home button goes to its start page (%s)\n", got.webNavigate.c_str()); ++failures; } }
+          openApp(APP_BROWSER);
+          SimState wa = s; wa.browser.status = -3; wa.browser.message = "On macOS the web pages are not available yet."; shot(wa, APP_CHARTS, "browser_unavailable"); openApp(APP_GROUND); }
+        {   // the plan window: Import and Dismiss take presses; the page's own buttons under it do not
+            openApp(APP_ROUTES);
+            bool took = false, dismissed = false;
+            for (float yy = 300; yy < 470 && !(took && dismissed); yy += 4) {
+                const Actions q1 = press(g_previewState, 560, yy); if (q1.planAccept) took = true;
+                const Actions q2 = press(g_previewState, 240, yy); if (q2.planDismiss) dismissed = true;
+            }
+            if (!took || !dismissed) { std::printf("FAIL: the plan window's Import and Dismiss\n"); ++failures; }
+            const Actions under = press(g_previewState, 760, 110);
+            if (under.planImport || under.planClear) { std::printf("FAIL: the page under the plan window took a press\n"); ++failures; }
+            openApp(APP_GROUND);
+        }
+        // the cabin lights: the slider sets the level in steps of 10 %; with them off, On brings back the level they last had
+        { bool slid = false, on = false, arm = false;   // (the Cabin app's page now)
+          SimState off = g; off.ground.cabinLight = 0;
+          openApp(APP_CABIN);
+          settings().cabinAuto = false;
+          for (float yy = 90; yy < 330 && !(slid && on && arm); yy += 3) {
+              const Actions q = press(g, 200, yy);
+              if (q.ground == GA_CABIN_LIGHT && q.groundIndex % 10 == 0 && q.groundIndex > 0 && q.groundIndex < 100) slid = true;
+              const Actions o = press(off, 275, yy);
+              if (o.ground == GA_CABIN_LIGHT && o.groundIndex > 0) on = true;
+              const Actions o2 = press(g, 460, yy);
+              if (o2.ground == GA_SLIDES_ARM) arm = true;
+          }
+          openApp(APP_GROUND);
+          if (!slid) { std::printf("FAIL: the cabin light slider\n"); ++failures; }
+          if (!on) { std::printf("FAIL: the cabin light On button\n"); ++failures; }
+          if (!arm) { std::printf("FAIL: the slides Arm button\n"); ++failures; } }
+        g.ground.onGround = false;
+        const Actions r = press(g, 78, jy);
+        if (r.ground != GA_NONE) { std::printf("FAIL: no jetway in the air\n"); ++failures; }
+        openApp(APP_HOME);
+    }
+    {   // a phone's tap: the finger was nowhere, then down and up at once (no hover before it); one tap opens an app
+        ImGuiIO& io = ImGui::GetIO();
+        SimState ph = s;
+        auto frames = [&](int n) { for (int i = 0; i < n; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; ImGui::NewFrame(); Actions act; build(fonts, ph, 800, kLogicalH, act); ImGui::Render(); } };
+        auto tap = [&](float x, float y, bool sameFrame) {   // as the emulator feeds a touch: through queuePointer / pumpPointer
+            auto pf = [&](int n) { for (int i = 0; i < n; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; pumpPointer(); ImGui::NewFrame(); Actions act; build(fonts, ph, 800, kLogicalH, act); ImGui::Render(); } };
+            queuePointer(-1000, -1000, -1); pf(3);
+            queuePointer(x, y, -1); queuePointer(x, y, 1);
+            if (!sameFrame) pf(1);
+            queuePointer(x, y, -1); queuePointer(x, y, 0); pf(4);
+            queuePointer(-1000, -1000, -1); pf(20);
+        };
+        {   // the same place with the finger there a frame first (as a mouse): does it open?
+            openApp(APP_HOME); frames(30);
+            io.AddMousePosEvent(88, 75); frames(2); io.AddMouseButtonEvent(0, true); frames(1); io.AddMouseButtonEvent(0, false); frames(1); io.AddMousePosEvent(-1000, -1000); frames(20);
+            std::printf("mouse tap: app %d\n", currentApp());
+        }
+        {   // a finger drags the App Store's list up, begun on an app: it scrolls, and nothing is installed or opened
+            openApp(APP_APPSTORE);
+            auto pf = [&](int n) { for (int i = 0; i < n; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; pumpPointer(); ImGui::NewFrame(); Actions act; build(fonts, ph, 800, kLogicalH, act); ImGui::Render(); } };
+            pf(20);
+            const auto before = settings().installed;
+            queuePointer(400, 300, -1); queuePointer(400, 300, 1); pf(2);
+            for (int k = 1; k <= 20; ++k) { queuePointer(400, 300 - k * 8.0f, -1); pf(1); }
+            queuePointer(400, 140, 0); pf(2); queuePointer(-1000, -1000, -1); pf(10);
+            if (settings().installed != before || currentApp() != APP_APPSTORE) { std::printf("FAIL: a drag on the App Store pressed an app\n"); ++failures; }
+            openApp(APP_HOME);
+        }
+        {   // typing in the Browser's address bar, then its last tab closed: the keys go too
+            SimState bs = s; bs.browser.status = 1; bs.browser.tabs = {{1, "Example", "https://example.com", false, 0}}; bs.browser.activeTab = 1; bs.browser.url = "https://example.com";
+            openApp(APP_BROWSER);
+            auto bf = [&](const SimState& st, int n) { for (int i = 0; i < n; ++i) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f / 30.0f; pumpPointer(); ImGui::NewFrame(); Actions act; build(fonts, st, 800, kLogicalH, act); ImGui::Render(); } };
+            bf(bs, 10);
+            for (float yy = 30; yy < 110 && !tabletTyping(); yy += 6) for (float xx = 200; xx < 600 && !tabletTyping(); xx += 40) {
+                queuePointer(xx, yy, -1); queuePointer(xx, yy, 1); bf(bs, 2); queuePointer(xx, yy, 0); bf(bs, 3);
+            }
+            if (!tabletTyping()) { std::printf("FAIL: could not type in the Browser's address bar\n"); ++failures; }
+            else {
+                SimState none = bs; none.browser.tabs.clear(); none.browser.activeTab = 0;
+                bf(none, 5);
+                if (tabletTyping()) { std::printf("FAIL: the keyboard stays up with every tab closed\n"); ++failures; }
+            }
+            queuePointer(-1000, -1000, -1); bf(bs, 3);
+            openApp(APP_HOME);
+        }
+        for (int same = 0; same < 2; ++same) {
+            openApp(APP_HOME); frames(30);
+            tap(88, 75, same != 0);
+            std::printf("phone tap (%s): app %d\n", same ? "down and up in one frame" : "down, then up", currentApp());
+            if (currentApp() == APP_HOME) { std::printf("FAIL: one phone tap does not open an app (%s)\n", same ? "down and up in one frame" : "down, then up"); ++failures; }
+            if (currentApp() != APP_HOME) { tap(30, 50, same != 0); if (currentApp() != APP_HOME) { std::printf("FAIL: one phone tap on Home does not go home (%d)\n", currentApp()); ++failures; openApp(APP_HOME); } }
+        }
+    }
+    {   // the arcade games played by random fingers for a while each: nothing goes out of its field, scores only grow
+        for (int g = 0; g < xpt::arcade::COUNT; ++g) {
+            xpt::arcade::reset(g);
+            unsigned seed = 7u + g * 13u;
+            int last = 0, games = 0;
+            for (int i = 0; i < 20000; ++i) {
+                seed = seed * 1103515245u + 12345u;
+                xpt::arcade::Input in;
+                const int k = (seed >> 16) % 7;
+                in.left = k == 0; in.right = k == 1; in.up = k == 2; in.down = k == 3; in.action = (seed >> 20) % 3 == 0;
+                in.leftHit = in.left && (seed >> 24) % 4 == 0; in.rightHit = in.right && (seed >> 24) % 4 == 0; in.upHit = in.up && (seed >> 24) % 4 == 0;
+                in.downHit = in.down && (seed >> 24) % 4 == 0; in.actionHit = in.action && (seed >> 25) % 3 == 0;
+                xpt::arcade::step(g, in, 1.0f / 60.0f);
+                const int sc = xpt::arcade::score(g);
+                if (sc < last && g != xpt::arcade::COCKPIT_21) { std::printf("FAIL: %s's score went down (%d to %d)\n", xpt::arcade::name(g), last, sc); ++failures; break; }   // (21: the miles go both ways)
+                last = sc;
+                if (xpt::arcade::over(g)) { ++games; xpt::arcade::reset(g); last = 0; }
+            }
+            std::printf("arcade %s: %d games over in 20000 steps\n", xpt::arcade::name(g), games);
+        }
+    }
+    {   // ImGui's recoverable errors (a Push without its Pop, an item before Begin...): in the sim each one is a "Dear ImGui" pop-up
+        const ImGuiContext& g = *ImGui::GetCurrentContext();
+        const char* log = g.DebugLogBuf.c_str();
+        int errs = 0;
+        for (const char* p = log; (p = std::strstr(p, "[imgui-error]")) != nullptr; ++p) {
+            const char* e = std::strchr(p, '\n');
+            std::printf("ImGui error: %.*s\n", (int)(e ? e - p : (long)std::strlen(p)), p);
+            if (++errs > 20) break;
+        }
+        if (errs) { std::printf("ui_shot: %d ImGui error(s) in the frames above\n", errs); ++failures; }
+    }
+    ImGui::DestroyContext();
+    std::printf(failures ? "ui_shot: %d failure(s)\n" : "ui_shot: ok\n", failures);
+    return failures ? 1 : 0;
+}
