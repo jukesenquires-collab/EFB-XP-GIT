@@ -1394,9 +1394,15 @@ void dataInfoStep() {
     std::vector<std::shared_ptr<const xpt::AptGeo>> l; std::vector<xpt::AptPoint> pts; bool indexing = false; int n = 0;
     if (g_mapStarted) xpt::aptdat::get(l, pts, indexing, n);
     d.push_back({"Airports", !g_mapStarted ? "read when the Map or Airports page first opens" : indexing ? "reading X-Plane's scenery..." : std::to_string(n) + " in X-Plane's scenery (custom first)"});
-    std::FILE* cf = std::fopen((root + "Custom Data/earth_nav.dat").c_str(), "rb");
+    const std::string customNav = root + "Custom Data/earth_nav.dat";
+    std::FILE* cf = std::fopen(customNav.c_str(), "rb");
+    const bool custom = cf != nullptr;
     if (cf) std::fclose(cf);
-    d.push_back({"Navaids", cf ? "Custom Data (your AIRAC, e.g. Navigraph's)" : "X-Plane's own (Resources/default data)"});
+    const std::string navPath = custom ? customNav : root + "Resources/default data/earth_nav.dat";
+    const std::string cycle = xpt::navdata::airacCycle(navPath);
+    const std::string source = custom ? "Custom Data" : "X-Plane's own (Resources/default data)";
+    const std::string cycleLabel = cycle.empty() ? "AIRAC cycle unavailable" : "AIRAC " + cycle;
+    d.push_back({"Navaids", source + " (" + cycleLabel + ")"});
     const std::string oa = xpt::ourairports::status();
     d.push_back({"Airport facts", xpt::ourairports::ready() ? "OurAirports, kept a month" : !g_ourAirportsStarted ? "OurAirports: when the Airports page opens" : oa});
     d.push_back({"Map tiles", "OpenStreetMap / Esri, kept a month in Output/XPTablet/tiles"});

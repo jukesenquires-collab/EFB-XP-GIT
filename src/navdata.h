@@ -13,6 +13,8 @@ namespace navdata {
 
 void start(const std::string& xplaneRoot);
 void stop();
+// The data cycle from an earth_nav.dat header, or empty when it is unavailable.
+std::string airacCycle(const std::string& navDataPath);
 void setView(double lat, double lon, double navNm, double fixNm);
 void get(std::vector<MapState::Navaid>& navs, std::vector<MapState::Fix>& fixes);
 // a filed route's words (after its departure) as points, from (lat, lon) on: its fixes and navaids (each the one of that name nearest

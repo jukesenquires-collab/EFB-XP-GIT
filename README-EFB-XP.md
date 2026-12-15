@@ -24,6 +24,8 @@ NOT tested inside X-Plane. Test it and report what you see.
   Already in the store: Navigraph, VATSIM Radar/Hub, SimBrief, ForeFlight, SkyVector, Hoppie ACARS, D-ATIS, Discord, Flightradar24...
 - Lighter iPad link (see EFB-XP-changes.patch): TCP_NODELAY, 2 ms server wake, tap steps not capped, light pictures while moving then sharp,
   separate changes sent separately, touch-moves once per screen refresh. Settings -> Performance: set the tablet rate to 60.
+- Settings -> Data shows the AIRAC cycle from the active earth_nav.dat (Custom Data first, then X-Plane's default); it says when the
+  header does not include a readable cycle.
 - Dispatch: "Reload OFP" button (top right): asks SimBrief for your latest plan (needs your SimBrief ID in Settings, Accounts), then the Flight Plan page
   shows its review window; the Flight Dispatch card, Take-off/Landing Perf and Weight & Balance all follow the imported plan.
 - Update checker off, no skunkcrafts_updater.cfg (it would restore the original).

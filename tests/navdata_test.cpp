@@ -1,0 +1,41 @@
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+#include "navdata.h"
+
+namespace fs = std::filesystem;
+
+int main() {
+    const fs::path dir = fs::temp_directory_path() /
+        ("xptablet-navdata-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    const fs::path path = dir / "earth_nav.dat";
+    int failures = 0;
+    auto check = [&](const char* name, const std::string& expected) {
+        const std::string actual = xpt::navdata::airacCycle(path.string());
+        if (actual != expected) {
+            std::cerr << "FAIL: " << name << " (expected '" << expected << "', got '" << actual << "')\n";
+            ++failures;
+        }
+    };
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "I\r\n1100 Version - data cycle 2602, build 20261215, metadata NavXP1100.1\r\n";
+    }
+    check("reads an AIRAC cycle from the X-Plane header", "2602");
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "I\n1100 Version - data cycle 2A02, build 20261215\n";
+    }
+    check("rejects a malformed cycle", "");
+    {
+        std::ofstream out(path, std::ios::binary);
+        out << "I\n1100 Version - data cycle 2602x, build 20261215\n";
+    }
+    check("rejects a cycle with a trailing character", "");
+    fs::remove_all(dir);
+    return failures ? 1 : 0;
+}
