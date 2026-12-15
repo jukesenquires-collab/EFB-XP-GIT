@@ -7,7 +7,9 @@ NOT tested inside X-Plane. Test it and report what you see.
 1. Free GitHub account -> new PRIVATE repository.
 2. Unzip EFB-XP-source.zip, upload the CONTENTS of the xptsrc folder (keep the .github folder).
 3. Actions tab -> "build" runs (15-25 min). Download the artifact "EFB-XP".
-4. Delete Resources/plugins/XPTablet (two copies fight over the tablet), copy the EFB-XP folder into Resources/plugins/.
+4. Close X-Plane, extract the artifact, and run `SETUP.bat` from the EFB-XP folder. Enter your X-Plane 12 folder when prompted;
+   the installer copies EFB-XP into Resources/plugins and does not delete files. If XPTablet is already installed, remove its old
+   plugin folder yourself to avoid two tablet plugins competing.
    Settings, notes, logbook and the paired iPad carry over (same data folders as XPTablet).
 5. X-Plane: Plugins menu -> EFB-XP.
 
@@ -24,6 +26,8 @@ NOT tested inside X-Plane. Test it and report what you see.
   Already in the store: Navigraph, VATSIM Radar/Hub, SimBrief, ForeFlight, SkyVector, Hoppie ACARS, D-ATIS, Discord, Flightradar24...
 - Lighter iPad link (see EFB-XP-changes.patch): TCP_NODELAY, 2 ms server wake, tap steps not capped, light pictures while moving then sharp,
   separate changes sent separately, touch-moves once per screen refresh. Settings -> Performance: set the tablet rate to 60.
+- Settings -> Data shows the AIRAC cycle from the active earth_nav.dat (Custom Data first, then X-Plane's default); it says when the
+  header does not include a readable cycle.
 - Dispatch: "Reload OFP" button (top right): asks SimBrief for your latest plan (needs your SimBrief ID in Settings, Accounts), then the Flight Plan page
   shows its review window; the Flight Dispatch card, Take-off/Landing Perf and Weight & Balance all follow the imported plan.
 - Update checker off, no skunkcrafts_updater.cfg (it would restore the original).

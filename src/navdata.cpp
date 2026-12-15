@@ -44,6 +44,24 @@ double distNm(double la1, double lo1, double la2, double lo2) {
     return std::sqrt(x * x + y * y) * 60.0;
 }
 bool exists(const std::string& p) { FILE* f = std::fopen(p.c_str(), "rb"); if (f) std::fclose(f); return f != nullptr; }
+std::string readAiracCycle(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return {};
+    char line[1024];
+    std::string cycle;
+    for (int i = 0; i < 4 && std::fgets(line, sizeof line, f); ++i) {
+        const char* at = std::strstr(line, "data cycle ");
+        if (!at) continue;
+        at += std::strlen("data cycle ");
+        if (std::strlen(at) < 4 || !std::isdigit((unsigned char)at[0]) || !std::isdigit((unsigned char)at[1]) ||
+            !std::isdigit((unsigned char)at[2]) || !std::isdigit((unsigned char)at[3])) break;
+        if (at[4] && at[4] != ',' && at[4] != ' ' && at[4] != '\r' && at[4] != '\n') break;
+        cycle.assign(at, 4);
+        break;
+    }
+    std::fclose(f);
+    return cycle;
+}
 std::string pick(const char* name) {
     const std::string custom = g_root + "Custom Data/" + name;
     return exists(custom) ? custom : g_root + "Resources/default data/" + name;
@@ -197,6 +215,8 @@ void run() {
 }
 
 } // namespace
+
+std::string airacCycle(const std::string& path) { return readAiracCycle(path); }
 
 void start(const std::string& xplaneRoot) {
     if (g_thread.joinable()) return;

@@ -1,0 +1,128 @@
+name: build-plugin
+on: [push, workflow_dispatch]
+
+env:
+  # Check https://developer.x-plane.com/sdk/plugin-sdk-downloads/ for the current link and adjust if needed.
+  SDK_URL: https://developer.x-plane.com/wp-content/plugins/code-sample-generation/sdk_zip_files/XPSDK420.zip
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch X-Plane SDK (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          curl -fsSL "$SDK_URL" -o sdk.zip
+          unzip -q sdk.zip -d sdk
+          echo "SDK_DIR=$(find "$PWD/sdk" -type d -name CHeaders -exec dirname {} \; | head -1)" >> "$GITHUB_ENV"
+      - name: Fetch X-Plane SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe -fsSL $env:SDK_URL -o sdk.zip
+          Expand-Archive -Path sdk.zip -DestinationPath sdk
+          $headers = Get-ChildItem sdk -Directory -Recurse | Where-Object { $_.Name -eq 'CHeaders' } | Select-Object -First 1
+          if (!$headers) { throw 'X-Plane SDK CHeaders directory was not found' }
+          "SDK_DIR=$($headers.Parent.FullName)" >> $env:GITHUB_ENV
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        # libcurl itself is built from source (CMakeLists.txt, XPT_BUNDLE_CURL); only OpenSSL's and zlib's static libraries are needed.
+        # GitHub's Ubuntu runners use the Azure mirror under ubuntu.com. During Canonical's DNS outage (2026-11-11,
+        # "Temporary failure resolving 'azure.archive.ubuntu.com'") every *.ubuntu.com mirror failed, so after two attempts the
+        # sources are pointed at kernel.org's Ubuntu mirror, which does not depend on ubuntu.com. Skipped if the headers are there.
+        run: |
+          if dpkg -s libssl-dev zlib1g-dev >/dev/null 2>&1; then echo "libssl-dev and zlib1g-dev already installed"; exit 0; fi
+          for i in 1 2 3 4 5; do
+            if sudo apt-get -o Acquire::Retries=2 update && sudo apt-get -o Acquire::Retries=2 install -y libssl-dev zlib1g-dev; then exit 0; fi
+            echo "apt attempt $i failed"
+            if [ "$i" = 2 ]; then
+              echo "switching to mirrors.edge.kernel.org"
+              printf '%s\n' \
+                "deb http://mirrors.edge.kernel.org/ubuntu jammy main universe" \
+                "deb http://mirrors.edge.kernel.org/ubuntu jammy-updates main universe" \
+                "deb http://mirrors.edge.kernel.org/ubuntu jammy-security main universe" | sudo tee /etc/apt/sources.list
+              sudo rm -f /etc/apt/sources.list.d/ubuntu.sources
+            fi
+            sleep 20
+          done
+          exit 1
+      - name: Windows deps
+        if: runner.os == 'Windows'
+        run: vcpkg install curl:x64-windows-static
+      - name: Configure (Linux/macOS)
+        if: runner.os != 'Windows'
+        run: cmake -S . -B build -DXPLANE_SDK="$SDK_DIR"
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cmake -S . -B build -DXPLANE_SDK="$SDK_DIR" -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
+      - run: cmake --build build --config Release
+      - name: Check Linux plugin dependencies
+        if: runner.os == 'Linux'
+        # libcurl/OpenSSL/zlib are built in: the plugin may only need libc, libm, libdl and the loader (X-Plane provides XPLM and OpenGL)
+        run: |
+          X=build/package/EFB-XP/lin_x64/EFB-XP.xpl
+          objdump -p "$X" | grep NEEDED || true
+          if objdump -p "$X" | grep NEEDED | grep -vE 'libc\.so|libm\.so|libdl\.so|ld-linux'; then echo "unexpected shared library dependency"; exit 1; fi
+      - run: ctest --test-dir build -C Release --output-on-failure
+      # macOS: the browser's and the media controls' apps started for real (the browser with CEF 117.2.5, X-Plane's own on the Mac, from
+      # CEF's builds). Told, but it does not stop the build: a download refused is not a fault in the plugin.
+      - name: macOS browser and media apps
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          set -x
+          ls -la build/package/EFB-XP/mac_x64 "build/package/EFB-XP/mac_x64/xptbrowser.app/Contents/Frameworks"
+          codesign --verify --deep --strict --verbose=2 build/package/EFB-XP/mac_x64/xptbrowser.app
+          codesign --verify --deep --strict --verbose=2 "build/package/EFB-XP/mac_x64/XPTablet Media.app"
+          cp -R "build/package/EFB-XP/mac_x64/XPTablet Media.app" build/
+          mrc=0; build/mac_smoke media || mrc=1
+          case "$(uname -m)" in arm64) P=macosarm64 ;; *) P=macosx64 ;; esac
+          # (117.2.5: the CEF X-Plane ships on macOS)
+          curl -fsSL -o cef.tar.bz2 "https://cef-builds.spotifycdn.com/cef_binary_117.2.5%2Bgda4c36a%2Bchromium-117.0.5938.152_${P}_minimal.tar.bz2"
+          mkdir -p cef && tar -xjf cef.tar.bz2 -C cef --strip-components 1
+          mkdir -p build/profile
+          build/mac_smoke browser "$PWD/build/package/EFB-XP/mac_x64/xptbrowser.app/Contents/MacOS/xptbrowser" \
+            "$PWD/cef/Release/Chromium Embedded Framework.framework" "$PWD/build/profile" || rc=1
+          tail -n 60 build/profile/xptbrowser.log || true
+          exit $(( ${rc:-0} | mrc ))
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with: { node-version: 22 }
+      # Local Connect, end to end: a real browser opens the page the real server serves, pairs with the code, is shown the tablet's
+      # picture and works it by touch (told, but it does not stop the build: a runner without a working headless browser is not a
+      # fault in the plugin)
+      - name: Local Connect end to end
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: node tests/e2e_localconnect.mjs build/local_host "$(command -v google-chrome || command -v chromium-browser || command -v chromium)" build/e2e
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EFB-XP-${{ runner.os }}
+          path: build/package/EFB-XP   # contains lin_x64 / mac_x64 / win_x64
+      - uses: actions/upload-artifact@v4   # the Windows symbols, for reading a crash's record (not part of the plugin)
+        if: runner.os == 'Windows'
+        with:
+          name: symbols-Windows
+          path: build/pdb
+
+  bundle:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: parts }
+      - name: Merge platforms
+        run: |
+          mkdir -p out/EFB-XP
+          # only the plugin's parts
+          for os in Linux Windows macOS; do cp -r parts/EFB-XP-$os/* out/EFB-XP/; done
+          find out -type f
+      - uses: actions/upload-artifact@v4
+        with: { name: EFB-XP, path: out }
