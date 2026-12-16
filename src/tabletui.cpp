@@ -1,4 +1,5 @@
 #include "tabletui.h"
+#include "weight_balance.h"
 #include "airspace_parse.h"
 #include "airlines.h"
 #include "imgui_internal.h"
@@ -9335,18 +9336,24 @@ void perfPage(ImDrawList* dl, const Fonts& f, const SimState& s, float w, float 
     textAt(dl, f.small, 28, cardBot + 70, kMuted, "Your ToLiss MCDU's PERF page is the reference: if they differ, fly the MCDU's numbers.");
 }
 void weightPage(ImDrawList* dl, const Fonts& f, const SimState& s, float w, float h) {
-    if (!s.ground.toliss) { toLissOnly(dl, f, w, h, "Weight & Balance"); return; }
     const FlightPlan& p = s.plan;
     const float top = kStatusH + kHeaderH + 10, bot = h - 12;
-    if (!p.loaded) {
+    const WeightBalancePageState pageState = weightBalancePageState(s.ground.toliss, p.loaded);
+    if (pageState == WeightBalancePageState::unsupportedAircraft) {
+        const float cy = (kStatusH + kHeaderH + h) * 0.5f;
+        textCentered(dl, f.bold, w * 0.5f, cy - 24, kInk, "Weight & Balance unavailable");
+        textCentered(dl, f.small, w * 0.5f, cy + 6, kMuted, "No verified loading data are configured for this aircraft.");
+        return;
+    }
+    if (pageState == WeightBalancePageState::noFlightPlan) {
         textCentered(dl, f.bold, w * 0.5f, (top + bot) * 0.5f - 20, kInk, "No flight plan yet");
         textCentered(dl, f.small, w * 0.5f, (top + bot) * 0.5f + 8, kMuted, "Import your plan in Flight Plan (SimBrief): its load sheet shows here.");
         return;
     }
     const std::string u = p.units.empty() ? "kg" : p.units;
-    const float midX = std::floor(w * 0.5f), cardBot = top + 248;
-    card(dl, ImVec2(12, top), ImVec2(midX - 5, bot), f, "LOAD");
-    card(dl, ImVec2(midX + 5, top), ImVec2(w - 12, bot), f, "AGAINST THE LIMITS");
+    const float midX = std::floor(w * 0.5f), cgTop = bot - 72, cardBot = cgTop - 8;
+    card(dl, ImVec2(12, top), ImVec2(midX - 5, cardBot), f, "SIMBRIEF LOAD");
+    card(dl, ImVec2(midX + 5, top), ImVec2(w - 12, cardBot), f, "AGAINST THE LIMITS");
     auto row = [&](float x0, float x1, float y, const char* k, const std::string& v) { textAt(dl, f.small, x0, y + 3, kMuted, k); const std::string vv = v.empty() ? "-" : v; const float vw = f.bold->CalcTextSizeA(fontPx(f.bold), 1e9f, 0, vv.c_str()).x; textAt(dl, f.bold, x1 - vw, y, kInk, vv.c_str()); };
     auto kg = [&](const std::string& v) { return v.empty() ? std::string() : wFmt(wNum(v)) + " " + u; };
     float y = top + 42; const float x0 = 28, x1 = midX - 21;
@@ -9360,20 +9367,29 @@ void weightPage(ImDrawList* dl, const Fonts& f, const SimState& s, float w, floa
     struct Lim { const char* name; std::string est, max; } L[3] = {{"Zero fuel weight", p.zfw, p.maxZfw}, {"Take-off weight", p.tow, p.maxTow}, {"Landing weight", p.ldw, p.maxLdw}};
     const float bx0 = midX + 21, bx1 = w - 28; float by = top + 44;
     for (const Lim& l : L) {
-        const double e = wNum(l.est), m = wNum(l.max), r = m > 0 ? e / m : 0;
+        const double e = wNum(l.est), m = wNum(l.max);
+        const WeightLimitAssessment assessment = assessWeightLimit(e, m);
         textAt(dl, f.small, bx0, by, kMuted, l.name);
         std::string v = l.est.empty() ? std::string("-") : wFmt(e) + " / " + (l.max.empty() ? std::string("?") : wFmt(m)) + " " + u;
         const float vw = f.bold->CalcTextSizeA(fontPx(f.bold), 1e9f, 0, v.c_str()).x; textAt(dl, f.bold, bx1 - vw, by - 3, kInk, v.c_str());
         dl->AddRectFilled(ImVec2(bx0, by + 26), ImVec2(bx1, by + 40), IM_COL32(255, 255, 255, 22), 7.0f);
-        if (m > 0 && e > 0) {
-            const ImU32 col = r >= 1.0 ? IM_COL32(255, 96, 96, 255) : r >= 0.95 ? kWarn : kGood;
-            dl->AddRectFilled(ImVec2(bx0, by + 26), ImVec2(bx0 + (bx1 - bx0) * (float)std::min(1.0, r), by + 40), col, 7.0f);
-            char mg[64]; std::snprintf(mg, sizeof mg, m >= e ? "Margin %s %s" : "Over by %s %s", wFmt(m - e).c_str(), u.c_str());
-            textAt(dl, f.small, bx0, by + 46, m >= e ? kMuted : IM_COL32(255, 96, 96, 255), mg);
+        if (assessment.state != WeightLimitState::unavailable) {
+            const ImU32 col = assessment.state == WeightLimitState::atOrOver ? IM_COL32(255, 96, 96, 255)
+                                : assessment.state == WeightLimitState::approaching ? kWarn : kGood;
+            dl->AddRectFilled(ImVec2(bx0, by + 26), ImVec2(bx0 + (bx1 - bx0) * (float)assessment.fill, by + 40), col, 7.0f);
+            char mg[64];
+            if (assessment.margin == 0) std::snprintf(mg, sizeof mg, "At limit");
+            else if (assessment.margin > 0) std::snprintf(mg, sizeof mg, "Margin %s %s", wFmt(assessment.margin).c_str(), u.c_str());
+            else std::snprintf(mg, sizeof mg, "Over by %s %s", wFmt(std::fabs(assessment.margin)).c_str(), u.c_str());
+            textAt(dl, f.small, bx0, by + 46, assessment.margin >= 0 ? kMuted : IM_COL32(255, 96, 96, 255), mg);
         }
         by += 84;
     }
-    textAt(dl, f.small, bx0, bot - 30, kMuted, "CG is not shown: read it on the MCDU's FUEL PRED page.");
+    dl->AddRectFilled(ImVec2(12, cgTop), ImVec2(w - 12, bot), IM_COL32(255, 255, 255, 12), 12.0f);
+    dl->AddRect(ImVec2(12, cgTop), ImVec2(w - 12, bot), IM_COL32(255, 255, 255, 30), 12.0f, 0, 1.0f);
+    textCentered(dl, f.bold, w * 0.5f, cgTop + 8, kMuted, "CG ENVELOPE UNAVAILABLE");
+    textCentered(dl, f.small, w * 0.5f, cgTop + 30, kMuted, "No verified ToLiss station arms or limits.");
+    textCentered(dl, f.small, w * 0.5f, cgTop + 48, kMuted, "Use the aircraft MCDU; CG is not estimated.");
 }
 void cabinPage(ImDrawList* dl, const Fonts& f, const SimState& s, float w, float h, Actions& act) {
     const GroundState& g = s.ground;
