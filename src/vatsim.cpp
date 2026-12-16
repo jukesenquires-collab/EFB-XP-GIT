@@ -37,11 +37,13 @@ void fetchOnce() {
         return;
     }
     wx::Json j;
-    if (!wx::parseJson(body, j)) { std::lock_guard<std::mutex> lk(g_mx); g_status = "VATSIM's data could not be read"; return; }
     std::unordered_map<std::string, VatsimPilot> pilots;
-    readPilots(j, pilots);
     std::vector<VatsimController> ctrls;
-    readControllers(j, ctrls);
+    if (!wx::parseJson(body, j) || !readFeed(j, pilots, ctrls)) {
+        std::lock_guard<std::mutex> lk(g_mx);
+        g_status = "VATSIM's data could not be read";
+        return;
+    }
     std::lock_guard<std::mutex> lk(g_mx);
     g_pilots.swap(pilots);
     g_ctrls.swap(ctrls);
