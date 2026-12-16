@@ -1,7 +1,7 @@
-// "XPTablet Media": XPTablet's media controls on macOS (src/media_mac_ipc.h says why it is an app of its own). Each moment it asks
+// "EFB-XP Media": EFB-XP's media controls on macOS (src/media_mac_ipc.h says why it is an app of its own). Each moment it asks
 // the player that is running (Spotify, or Apple Music) what it plays, and passes on the plugin's play / pause / skip / seek and
 // volumes, all by AppleScript. A player that is not running is never asked (asking would start it). It quits when told to, or when
-// X-Plane is gone. Started by the plugin: open -g -j -n -a "XPTablet Media.app" --args --xptm-parent=<X-Plane's process>
+// X-Plane is gone. Started by the plugin: open -g -j -n -a "EFB-XP Media.app" --args --efbxp-parent=<X-Plane's process>
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 
@@ -166,8 +166,8 @@ std::string argValue(int argc, char** argv, const char* key) {
 
 int main(int argc, char** argv) {
     @autoreleasepool {
-        const std::string parent = argValue(argc, argv, "--xptm-parent");
-        if (parent.empty()) { std::fprintf(stderr, "XPTablet Media is started by XPTablet\n"); return 2; }
+        const std::string parent = argValue(argc, argv, "--efbxp-parent");
+        if (parent.empty()) { std::fprintf(stderr, "EFB-XP Media is started by EFB-XP\n"); return 2; }
         const pid_t ppid = (pid_t)std::atol(parent.c_str());
         const std::string name = std::string("/") + xptm::shmName() + "_" + parent;
         const int fd = shm_open(name.c_str(), O_RDWR, 0600);

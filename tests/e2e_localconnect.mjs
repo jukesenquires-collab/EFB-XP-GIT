@@ -69,7 +69,7 @@ try {
   await shot('3_mirror_home');
   const home = await picture();
   check(/^1200x720 /.test(home) && Number(home.split(' ')[1]) > 40, 'the picture is the tablet\'s, whole (' + home + ')');
-  check(Boolean(await js("localStorage.getItem('xptablet.lc.token')")), 'the device keeps its token');
+  check(Boolean(await js("localStorage.getItem('efbxp.lc.token')")), 'the device keeps its token');
   // a finger on the Map in the favorites bar: the tablet in the "sim" opens it, and the picture follows
   const appsBefore = hostLines.filter((l) => /^app: /.test(l)).length;
   await touch(270, 410);

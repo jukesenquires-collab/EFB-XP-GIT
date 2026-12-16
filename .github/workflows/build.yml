@@ -80,8 +80,8 @@ jobs:
           set -x
           ls -la build/package/EFB-XP/mac_x64 "build/package/EFB-XP/mac_x64/xptbrowser.app/Contents/Frameworks"
           codesign --verify --deep --strict --verbose=2 build/package/EFB-XP/mac_x64/xptbrowser.app
-          codesign --verify --deep --strict --verbose=2 "build/package/EFB-XP/mac_x64/XPTablet Media.app"
-          cp -R "build/package/EFB-XP/mac_x64/XPTablet Media.app" build/
+          codesign --verify --deep --strict --verbose=2 "build/package/EFB-XP/mac_x64/EFB-XP Media.app"
+          cp -R "build/package/EFB-XP/mac_x64/EFB-XP Media.app" build/
           mrc=0; build/mac_smoke media || mrc=1
           case "$(uname -m)" in arm64) P=macosarm64 ;; *) P=macosx64 ;; esac
           # (117.2.5: the CEF X-Plane ships on macOS)

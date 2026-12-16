@@ -1,4 +1,4 @@
-// macOS media controls: Spotify and Apple Music, through "XPTablet Media.app" beside the plugin (src/media_mac_ipc.h says why an
+// macOS media controls: Spotify and Apple Music, through "EFB-XP Media.app" beside the plugin (src/media_mac_ipc.h says why an
 // app of its own). This side starts it, shares a block of memory with it, reads what it says and passes on the commands.
 #include "media_platform.h"
 
@@ -64,7 +64,7 @@ void makeRunnable(const std::string& path, bool program) {
 bool launch() {
     g_launchedAt = std::chrono::steady_clock::now();
     makeRunnable(g_app, false);
-    const std::string arg = "--xptm-parent=" + std::to_string((long)getpid());
+    const std::string arg = "--efbxp-parent=" + std::to_string((long)getpid());
     const char* argv[] = {"/usr/bin/open", "-g", "-j", "-n", "-a", g_app.c_str(), "--args", arg.c_str(), nullptr};
     pid_t pid = 0;
     if (posix_spawn(&pid, "/usr/bin/open", nullptr, nullptr, const_cast<char* const*>(argv), environ) != 0) return false;
@@ -101,7 +101,7 @@ bool snapshot(Info& info, int& notAllowed, float& pv, float& mv, int& mm, bool& 
 bool init() {
     if (g_shm) return true;
     const std::string folder = myFolder();
-    g_app = folder + "/XPTablet Media.app";
+    g_app = folder + "/EFB-XP Media.app";
     struct stat st;
     if (folder.empty() || stat(g_app.c_str(), &st) != 0) return false;   // (not installed: no media controls)
     g_shmName = std::string("/") + xptm::shmName() + "_" + std::to_string((long)getpid());
@@ -143,7 +143,7 @@ bool poll(Info& info, std::string& artBytes) {
     if (!g_haveLast) return false;
     info = g_last;
     if (notAllowed) {   // (macOS said no: where to say yes)
-        info.title = "Allow XPTablet Media to control " + info.app;
+        info.title = "Allow EFB-XP Media to control " + info.app;
         info.artist = "System Settings, Privacy & Security, Automation";
         info.album.clear(); info.artUrl.clear(); info.playing = false; info.posSec = info.lenSec = -1; info.canSeek = false;
     }

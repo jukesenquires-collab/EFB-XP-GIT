@@ -1,6 +1,6 @@
 // OurAirports (ourairports.com, public domain): real-world names, places and radio frequencies for the Airports page, CTAF
 // among them. Two CSV files, downloaded on a thread of their own the first time the page opens, kept a month in
-// Output/XPTablet/ourairports. No X-Plane calls here.
+// Output/EFB-XP/ourairports. No X-Plane calls here.
 #pragma once
 
 #include <string>

@@ -125,7 +125,7 @@ bool start(const std::string& helper, const std::string& cefDir, const std::stri
     if (!makeShared(err)) { g_err = err; return false; }
     const std::string pid = std::to_string(myPid());
 #if defined(_WIN32)
-    std::string cmd = "\"" + helper + "\" \"--xptb-cef-dir=" + cefDir + "\" \"--xptb-profile=" + profile + "\" --xptb-parent=" + pid;
+    std::string cmd = "\"" + helper + "\" \"--efbxp-cef-dir=" + cefDir + "\" \"--efbxp-profile=" + profile + "\" --efbxp-parent=" + pid;
     STARTUPINFOA si;
     std::memset(&si, 0, sizeof si);
     si.cb = sizeof si;
@@ -144,7 +144,7 @@ bool start(const std::string& helper, const std::string& cefDir, const std::stri
     }
   #endif
     makeRunnable(helper, true);
-    const std::string a1 = "--xptb-cef-dir=" + cefDir, a2 = "--xptb-profile=" + profile, a3 = "--xptb-parent=" + pid;
+    const std::string a1 = "--efbxp-cef-dir=" + cefDir, a2 = "--efbxp-profile=" + profile, a3 = "--efbxp-parent=" + pid;
     char* argv[] = {const_cast<char*>(helper.c_str()), const_cast<char*>(a1.c_str()), const_cast<char*>(a2.c_str()), const_cast<char*>(a3.c_str()), nullptr};
     if (posix_spawn(&g_pid, helper.c_str(), nullptr, nullptr, argv, environ) != 0) {
         err = "cannot start " + helper;

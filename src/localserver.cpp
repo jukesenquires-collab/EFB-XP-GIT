@@ -230,8 +230,8 @@ struct Server {
             mbedtls_x509write_crt_set_md_alg(&w, MBEDTLS_MD_SHA256);
             mbedtls_x509write_crt_set_subject_key(&w, &k);
             mbedtls_x509write_crt_set_issuer_key(&w, &k);
-            if (mbedtls_x509write_crt_set_subject_name(&w, "CN=XPTablet Local Connect,O=XPTablet") != 0 ||
-                mbedtls_x509write_crt_set_issuer_name(&w, "CN=XPTablet Local Connect,O=XPTablet") != 0) { err = "could not make a certificate"; break; }
+            if (mbedtls_x509write_crt_set_subject_name(&w, "CN=EFB-XP Local Connect,O=EFB-XP") != 0 ||
+                mbedtls_x509write_crt_set_issuer_name(&w, "CN=EFB-XP Local Connect,O=EFB-XP") != 0) { err = "could not make a certificate"; break; }
             unsigned char serial[16];
             random(serial, sizeof serial);
             serial[0] = (unsigned char)((serial[0] & 0x7F) | 0x01);
@@ -326,7 +326,7 @@ struct Server {
 
     // ---- starting ----
     bool begin(std::string& err) {
-        const char* pers = "xptablet-local-connect";
+        const char* pers = "efbxp-local-connect";
         if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy, (const unsigned char*)pers, std::strlen(pers)) != 0) { err = "the computer gave no randomness"; return false; }
         if (!loadIdentity(err)) return false;
         if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_SERVER, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) { err = "TLS could not be set up"; return false; }

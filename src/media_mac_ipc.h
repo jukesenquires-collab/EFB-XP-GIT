@@ -1,4 +1,4 @@
-// macOS media controls: a small app of XPTablet's own ("XPTablet Media.app", src/media_helper_mac.mm) asks Spotify and Apple Music
+// macOS media controls: a small EFB-XP app ("EFB-XP Media.app", src/media_helper_mac.mm) asks Spotify and Apple Music
 // what they play and tells them to play, pause or skip (AppleScript, their public scripting). It is an app of its own so that
 // macOS asks the user once whether *it* may control them (X-Plane itself is not allowed to send Apple events), started through
 // Launch Services ("open") so that it answers for itself. It shares this block of memory with the plugin (src/media_mac.cpp).
@@ -9,7 +9,7 @@
 
 namespace xptm {
 
-constexpr uint32_t kMagic = 0x5850544D;   // "XPTM"
+constexpr uint32_t kMagic = 0x4546584D;   // "EFXM"
 constexpr uint32_t kVersion = 1;
 constexpr int kCmds = 32;
 constexpr int kArtMax = 4 << 20;          // the cover, as the player gives it (PNG / JPEG)
@@ -46,6 +46,6 @@ struct Shared {
     uint8_t art[kArtMax];
 };
 
-inline const char* shmName() { return "XPTabletMedia"; }
+inline const char* shmName() { return "EFBXPMedia"; }
 
 } // namespace xptm

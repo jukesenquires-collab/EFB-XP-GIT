@@ -7138,7 +7138,7 @@ void checklistsPage(ImDrawList* dl, const Fonts& f, const SimState& s, float w, 
         }
     }
     {
-        const char* note = own ? s.checklistSource.c_str() : "Your own: Output/XPTablet/Checklists/<ICAO>.txt";
+        const char* note = own ? s.checklistSource.c_str() : "Your own: Output/EFB-XP/Checklists/<ICAO>.txt";
         if (g_clKind > 0) note = "General procedures, for the simulator only";
         textAt(dl, f.small, 12, top + 34, kMuted, note);
     }
@@ -10283,7 +10283,7 @@ void drawPullDown(ImDrawList* dl, const Fonts& f, const SimState& s, float w, fl
 }
 
 
-// ---- a Custom theme's editor: its background and accent on colour wheels, a picture (from plugins/XPTablet/backgrounds), and a preview
+// ---- a Custom theme's editor: its background and accent on colour wheels, a picture (from Output/EFB-XP/backgrounds), and a preview
 int g_customEdit = -1;   // the Custom being edited (0-2), -1 none
 double g_customEditT0 = -10;
 // A colour picker as XGSE has it: a ring of hues, and in it a triangle with that hue at one corner, white at the next and black at the

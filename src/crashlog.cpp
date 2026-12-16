@@ -48,7 +48,7 @@ void frame(DWORD64 pc) {
     if (!base) base = std::strrchr(path, '/');
     base = base ? base + 1 : path;
     char b[512];
-    std::snprintf(b, sizeof b, "  %s+0x%llx%s\r\n", base, (unsigned long long)(m ? pc - (DWORD64)m : pc), m && m == g_self ? "   <- XPTablet" : "");
+    std::snprintf(b, sizeof b, "  %s+0x%llx%s\r\n", base, (unsigned long long)(m ? pc - (DWORD64)m : pc), m && m == g_self ? "   <- EFB-XP" : "");
     out(b);
 }
 // the call stack from a context, by the unwind tables (x64): each frame's place, at most 48 of them
@@ -138,19 +138,19 @@ LONG CALLBACK veh(EXCEPTION_POINTERS* ep) {
         break;
     default: return EXCEPTION_CONTINUE_SEARCH;
     }
-    // (only faults in XPTablet's code, or with XPTablet's code on the stack, are worth the record; others are handled by their own)
+    // (only faults in EFB-XP's code, or with EFB-XP's code on the stack, are worth the record; others are handled by their own)
     HMODULE m = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)ep->ExceptionRecord->ExceptionAddress, &m);
     if (InterlockedIncrement(&g_told) > 8) return EXCEPTION_CONTINUE_SEARCH;
     char b[512];
-    std::snprintf(b, sizeof b, "exception 0x%08lx at %p%s", (unsigned long)code, ep->ExceptionRecord->ExceptionAddress, m == g_self ? " (in XPTablet)" : "");
+    std::snprintf(b, sizeof b, "exception 0x%08lx at %p%s", (unsigned long)code, ep->ExceptionRecord->ExceptionAddress, m == g_self ? " (in EFB-XP)" : "");
     header(b);
     if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
         std::snprintf(b, sizeof b, "  %s address 0x%llx\r\n", ep->ExceptionRecord->ExceptionInformation[0] == 0 ? "reading" : ep->ExceptionRecord->ExceptionInformation[0] == 1 ? "writing" : "executing",
                       (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
         out(b);
     }
-    if (const char* w = g_here) { std::snprintf(b, sizeof b, "  XPTablet was in: %s\r\n", w); out(b); }
+    if (const char* w = g_here) { std::snprintf(b, sizeof b, "  EFB-XP was in: %s\r\n", w); out(b); }
     walk(ep->ContextRecord, code == EXCEPTION_STACK_OVERFLOW);
     return EXCEPTION_CONTINUE_SEARCH;
 }

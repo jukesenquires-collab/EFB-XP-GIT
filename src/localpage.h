@@ -70,7 +70,7 @@ p { margin: 0 0 16px; color: #9fb0cc; font-size: 14px; }
 R"XPT(<script>
 (function () {
   'use strict';
-  var VERSION = 4, TOKEN = 'xptablet.lc.token';
+  var VERSION = 4, TOKEN = 'efbxp.lc.token';
   var $ = function (id) { return document.getElementById(id); };
   var canvas = $('canvas'), ctx = canvas.getContext('2d'), wrap = $('wrap'), panel = $('panel'), code = $('code');
   var ws = null, stop = false, reload = false, live = false, fullW = 800, fullH = 480, chain = Promise.resolve(), gotPicture = false;
@@ -105,7 +105,7 @@ R"XPT(<script>
   function text(u, at) { var n = 0, sh = 0, c; do { c = u[at++]; n |= (c & 0x7F) << sh; sh += 7; } while (c & 0x80 && at < u.length); return new TextDecoder().decode(u.subarray(at, at + n)); }
 
   // ---- the tablet's theme on these screens (kept for the next visit, so the page opens in it) ----
-  var THEME = 'xptablet.lc.theme';
+  var THEME = 'efbxp.lc.theme';
   function applyTheme(t) {
     if (!t || !t.top) return;
     var r = document.documentElement.style;
