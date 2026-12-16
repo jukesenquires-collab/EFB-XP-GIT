@@ -30,22 +30,23 @@ folder and opens in the tablet's Documents app. The forum description is `docs/f
 ## Local Connect
 
 Open Settings > Local Connect, switch it on, and visit the shown address in a phone, tablet, or computer browser on the same
-private network. The browser may warn that the TLS certificate was created on the simulator computer; continue only if you trust
-that computer. Enter the pairing code shown in X-Plane once; the device then reconnects with its stored token.
+private network. The Windows ZIP also includes `EFB-XP-Setup.exe` and the `EFB-XP Remote` launcher; the launcher opens the full
+tablet in your default browser. The browser may warn that the TLS certificate was created on the simulator computer; continue
+only if you recognize and trust that computer. Enter the pairing code shown in X-Plane once; the device then reconnects with its
+stored token.
 
-Local Connect is a responsive semantic client, not a stream of cockpit screenshots. Its initial remote slice shows live aircraft
-position and flight values plus the active SimBrief OFP and any fetched preview. From Dispatch it can fetch the latest OFP,
-review its briefing, then import or dismiss that preview through EFB-XP's existing flow. The cockpit and remote view use the same
-EFB-XP state. Other EFB-XP apps are not yet implemented in the remote client and remain available in the cockpit and popup.
+The responsive remote page shows live aircraft position and Dispatch information; choose **Full tablet** to operate the actual
+EFB-XP tablet remotely. The full view uses the existing paired picture-and-input stream, so tablet apps, forms, and games remain
+the same as in the cockpit. Read `docs/WINDOWS_INSTALL.md` for Windows setup and certificate guidance.
 
 The server remains off until enabled, binds only to the computer's private-network address, and requires TLS, a same-origin
 WebSocket, and one-time device pairing. Five wrong pairing codes lock out that address for a minute; only token hashes are
 stored, and Forget removes a device. Up to four paired devices can connect. A paired device can read flight and Dispatch data
 and request the supported Dispatch actions, so pair only devices you trust.
 
-Source: `src/localserver.cpp` (TLS server, pairing, and semantic protocol), `src/localpage.h` (responsive client), and
-`src/plugin.cpp` (live state and Dispatch actions). Tests: `ctest` (server over real TLS) and
-`tests/e2e_localconnect.mjs` (browser pairing, live-state rendering, responsive layout, and a Dispatch request against
+Source: `src/localserver.cpp` (TLS server, pairing, and both remote protocols), `src/localpage.h` (responsive and full-tablet
+views), and `src/plugin.cpp` (live tablet state and input). Tests: `ctest` (server over real TLS and launcher address validation)
+and `tests/e2e_localconnect.mjs` (browser pairing, live state, Dispatch, tablet images, and remote input against
 `tests/local_host.cpp`, a stand-in for the simulator plugin).
 
 ## Build

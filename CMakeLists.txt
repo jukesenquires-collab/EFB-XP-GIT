@@ -297,6 +297,41 @@ if(XPT_BUILD_PLUGIN)
     endforeach()
     add_dependencies(EFBXP xptbrowser)
   endif()
+
+  if(WIN32 AND XPT_LOCAL_CONNECT)
+    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/package/EFB-XP")
+    configure_file("${CMAKE_SOURCE_DIR}/docs/WINDOWS_INSTALL.md" "${CMAKE_BINARY_DIR}/package/EFB-XP/README-Windows.md" COPYONLY)
+    set(XPT_FILETYPE "VFT_APP")
+    set(XPT_DESC "Secure browser launcher for EFB-XP Local Connect")
+    set(XPT_NAME "EFB-XP-Remote")
+    set(XPT_FILE "EFB-XP-Remote.exe")
+    configure_file("${CMAKE_SOURCE_DIR}/tools/version.rc.in" "${CMAKE_BINARY_DIR}/win/remote_version.rc" @ONLY)
+    add_executable(efbxp_remote WIN32 src/remote_launcher_win.cpp "${CMAKE_BINARY_DIR}/win/remote_version.rc")
+    target_include_directories(efbxp_remote PRIVATE src)
+    target_compile_features(efbxp_remote PRIVATE cxx_std_17)
+    target_compile_definitions(efbxp_remote PRIVATE NOMINMAX=1 WIN32_LEAN_AND_MEAN=1 UNICODE=1 _UNICODE=1)
+    target_link_libraries(efbxp_remote PRIVATE shell32 user32)
+    set_target_properties(efbxp_remote PROPERTIES OUTPUT_NAME "EFB-XP-Remote"
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/package/EFB-XP")
+    foreach(cfg ${CMAKE_CONFIGURATION_TYPES})
+      string(TOUPPER ${cfg} CFG)
+      set_target_properties(efbxp_remote PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${CFG} "${CMAKE_BINARY_DIR}/package/EFB-XP")
+    endforeach()
+
+    configure_file("${CMAKE_SOURCE_DIR}/installer/EFB-XP-Setup.iss.in"
+      "${CMAKE_BINARY_DIR}/EFB-XP-Setup.iss" @ONLY)
+    find_program(XPT_ISCC_EXECUTABLE NAMES ISCC.exe ISCC
+      PATHS "C:/Program Files (x86)/Inno Setup 6" "C:/Program Files/Inno Setup 6")
+    if(NOT XPT_ISCC_EXECUTABLE)
+      message(FATAL_ERROR "Inno Setup 6 (ISCC.exe) is required to build the Windows installer")
+    endif()
+    add_custom_target(windows_installer
+      COMMAND "${XPT_ISCC_EXECUTABLE}" "${CMAKE_BINARY_DIR}/EFB-XP-Setup.iss"
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+        "${CMAKE_BINARY_DIR}/package/EFB-XP-Setup.exe" "${CMAKE_BINARY_DIR}/package/EFB-XP/EFB-XP-Setup.exe"
+      DEPENDS EFBXP efbxp_remote
+      VERBATIM)
+  endif()
 endif()
 
 # --- The emulator: the real plugin against a stand-in for X-Plane (emulator/), to try changes without X-Plane ------------------
@@ -385,11 +420,14 @@ if(XPT_BUILD_TESTS)
   add_executable(storage_test tests/storage_test.cpp src/efb_storage.cpp)
   target_include_directories(storage_test PRIVATE src)
   add_test(NAME efb_storage_namespace COMMAND storage_test)
+  add_executable(remote_endpoint_test tests/remote_endpoint_test.cpp)
+  target_include_directories(remote_endpoint_test PRIVATE src)
+  add_test(NAME remote_endpoint_validation COMMAND remote_endpoint_test)
   if(XPT_LOCAL_CONNECT)   # the server over real TLS on this machine: the page, pairing, the token, the refusals
     add_executable(localserver_test tests/localserver_test.cpp)
     target_link_libraries(localserver_test PRIVATE xpt_local)
     add_test(NAME local_connect_server COMMAND localserver_test)
-    # a stand-in for the plugin (the real tablet, server and mirror): tests/e2e_localconnect.mjs drives a browser against it
+    # a stand-in for the plugin (the real tablet, server, overview and mirror): tests/e2e_localconnect.mjs drives a browser against it
     add_executable(local_host tests/local_host.cpp)
     target_link_libraries(local_host PRIVATE xpt_local xpt_ui)
   endif()

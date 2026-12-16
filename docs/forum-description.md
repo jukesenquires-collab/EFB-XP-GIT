@@ -48,9 +48,11 @@ Free. Windows, macOS and Linux. X-Plane 12.
 
 Settings > Local Connect, switch it on, and open the address it shows in a browser on a phone, tablet, or computer on the same private network. The browser may warn that the TLS certificate was created on your simulator computer; continue only if you trust that computer. Enter the 6-digit code shown in X-Plane once; the device reconnects with its stored token.
 
-Local Connect is a responsive semantic view, not a screenshot mirror. The current remote client shows live aircraft position and flight values and the active or pending SimBrief OFP. You can fetch an OFP, review it, then import or dismiss the preview through EFB-XP's existing flow. Both clients use the same EFB-XP state. Other apps are not yet part of the remote client and remain available in the cockpit and popup.
+Local Connect opens with a responsive flight and Dispatch overview. Choose **Full tablet** to operate the actual tablet remotely: its apps, forms, and games are shown and controlled over the existing paired picture-and-input stream. On Windows, the ZIP includes an installer and a small launcher that opens the full tablet in your default browser. The browser keeps normal TLS certificate checks; if it warns about the simulator's self-signed certificate, continue only if you recognize and trust that simulator.
 
 The server is off until enabled, binds only to a private-network address, and requires TLS, a same-origin WebSocket, and one-time device pairing. Five wrong codes lock out that address for a minute; only token hashes are stored, and paired devices can be removed in Settings.
+
+The Windows installer and launcher are unsigned because code signing is not configured. See `docs/WINDOWS_INSTALL.md` for installation and certificate guidance.
 
 ## Good to know
 

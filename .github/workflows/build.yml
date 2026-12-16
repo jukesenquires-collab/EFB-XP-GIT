@@ -55,6 +55,9 @@ jobs:
       - name: Windows deps
         if: runner.os == 'Windows'
         run: vcpkg install curl:x64-windows-static
+      - name: Windows installer tool
+        if: runner.os == 'Windows'
+        run: choco install innosetup --yes --no-progress
       - name: Configure (Linux/macOS)
         if: runner.os != 'Windows'
         run: cmake -S . -B build -DXPLANE_SDK="$SDK_DIR"
@@ -63,6 +66,36 @@ jobs:
         shell: bash
         run: cmake -S . -B build -DXPLANE_SDK="$SDK_DIR" -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static
       - run: cmake --build build --config Release
+      - name: Build and verify Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build --config Release --target windows_installer
+          $installer = Join-Path $PWD 'build\package\EFB-XP-Setup.exe'
+          if (!(Test-Path $installer)) { throw 'EFB-XP-Setup.exe was not produced' }
+          $installRoot = Join-Path $env:RUNNER_TEMP 'efbxp-installer-smoke\Resources\plugins'
+          & $installer /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$installRoot"
+          if ($LASTEXITCODE -ne 0) { throw "Installer smoke test failed with exit code $LASTEXITCODE" }
+          if (!(Test-Path (Join-Path $installRoot 'EFB-XP\win_x64\EFB-XP.xpl'))) { throw 'Installer did not install the Windows plugin' }
+          if (!(Test-Path (Join-Path $env:ProgramFiles 'EFB-XP Remote\EFB-XP-Remote.exe'))) { throw 'Installer did not install the remote launcher' }
+      - name: Package downloadable Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = (Resolve-Path 'build\package\EFB-XP').Path
+          $zip = Join-Path $PWD 'build\package\EFB-XP-Windows.zip'
+          if (Test-Path $zip) { Remove-Item -LiteralPath $zip }
+          Compress-Archive -Path (Join-Path $package '*') -DestinationPath $zip -CompressionLevel Optimal
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $names = $archive.Entries | ForEach-Object { $_.FullName }
+            foreach ($required in @('EFB-XP-Setup.exe', 'EFB-XP-Remote.exe', 'win_x64/EFB-XP.xpl')) {
+              if ($names -notcontains $required) { throw "Windows ZIP is missing $required" }
+            }
+          } finally { $archive.Dispose() }
       - name: Check Linux plugin dependencies
         if: runner.os == 'Linux'
         # libcurl/OpenSSL/zlib are built in: the plugin may only need libc, libm, libdl and the loader (X-Plane provides XPLM and OpenGL)
@@ -95,17 +128,19 @@ jobs:
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'
         with: { node-version: 22 }
-      # Local Connect, end to end: a real browser opens the page the real server serves, pairs with the code, is shown the tablet's
-      # picture and works it by touch (told, but it does not stop the build: a runner without a working headless browser is not a
-      # fault in the plugin)
+      # Local Connect, end to end: a real browser pairs, reads semantic state, and operates the tablet picture/input view.
       - name: Local Connect end to end
         if: runner.os == 'Linux'
-        continue-on-error: true
         run: node tests/e2e_localconnect.mjs build/local_host "$(command -v google-chrome || command -v chromium-browser || command -v chromium)" build/e2e
       - uses: actions/upload-artifact@v4
         with:
           name: EFB-XP-${{ runner.os }}
           path: build/package/EFB-XP   # contains lin_x64 / mac_x64 / win_x64
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: EFB-XP-Windows-Installer
+          path: build/package/EFB-XP-Windows.zip
       - uses: actions/upload-artifact@v4   # the Windows symbols, for reading a crash's record (not part of the plugin)
         if: runner.os == 'Windows'
         with:

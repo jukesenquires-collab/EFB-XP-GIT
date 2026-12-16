@@ -17,6 +17,8 @@ a version already on SkunkCrafts). The same workflow runs from GitHub: Actions >
 
 A version can be released once: the workflow stops if the release branch already has it. The release branch only gets new commits.
 
+The Windows build job publishes `EFB-XP-Windows.zip`, containing `EFB-XP-Setup.exe`, the `EFB-XP Remote` launcher, and the plugin package. Code signing is not configured; do not describe these Windows binaries as signed. The browser companion deliberately uses the user's default browser and its normal TLS certificate validation.
+
 Release from the newest commit on main (leave `commit` empty). The workflow pushes the `v<version>` tag with GitHub Actions' own
 token, and GitHub refuses that token a tag on an older commit whose workflow files differ from main's ("refusing to allow a GitHub
 App to create or update workflow ... without `workflows` permission"). Claude Code sessions cannot push tags or make releases

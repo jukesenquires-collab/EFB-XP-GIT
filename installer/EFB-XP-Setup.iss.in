@@ -1,0 +1,26 @@
+#define AppVersion "@XPT_VERSION_STR@"
+
+[Setup]
+AppId={{39D7E02F-27DD-4AC8-87DE-A90D9ACD8041}
+AppName=EFB-XP
+AppVersion={#AppVersion}
+AppPublisher=Alpine Aviation
+DefaultDirName=C:\X-Plane 12\Resources\plugins
+DefaultGroupName=EFB-XP
+DisableProgramGroupPage=yes
+ArchitecturesAllowed=x64
+ArchitecturesInstallIn64BitMode=x64
+PrivilegesRequired=admin
+WizardStyle=modern
+OutputDir=@CMAKE_BINARY_DIR@/package
+OutputBaseFilename=EFB-XP-Setup
+Compression=lzma2
+SolidCompression=yes
+
+[Files]
+Source: "@CMAKE_BINARY_DIR@/package/EFB-XP/*"; Excludes: "EFB-XP-Remote.exe,EFB-XP-Setup.exe"; DestDir: "{app}\EFB-XP"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "@CMAKE_BINARY_DIR@/package/EFB-XP/EFB-XP-Remote.exe"; DestDir: "{autopf}\EFB-XP Remote"; Flags: ignoreversion
+
+[Icons]
+Name: "{autoprograms}\EFB-XP Remote"; Filename: "{autopf}\EFB-XP Remote\EFB-XP-Remote.exe"
+Name: "{autodesktop}\EFB-XP Remote"; Filename: "{autopf}\EFB-XP Remote\EFB-XP-Remote.exe"

@@ -1,4 +1,4 @@
-// Local Connect's semantic browser client. It renders shared EFB-XP state, not a stream of tablet pixels.
+// Local Connect's browser client: semantic flight data or the paired tablet picture/input stream.
 #pragma once
 
 namespace xpt {
@@ -60,15 +60,28 @@ h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); line-height: 1.15; }
 .brief-item p, pre { margin: 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
 .status-line { min-height: 24px; margin: 10px 0 0; color: var(--muted); }
 #gate { position: fixed; inset: 0; z-index: 5; display: grid; place-items: center; padding: 24px; background: var(--bg); }
-#gate[hidden], #app[hidden], #pair-form[hidden], #retry[hidden] { display: none; }
+#gate[hidden], #app[hidden], #pair-form[hidden], #retry[hidden], #tablet-view[hidden], #open-tablet[hidden] { display: none; }
 .gate-card { width: min(430px, 100%); padding: 28px; border: 1px solid var(--line); border-radius: 20px; background: var(--panel); }
 .gate-card h1 { margin-bottom: 8px; font-size: 24px; }
 .gate-card p { color: var(--muted); }
 #pair-form { display: flex; gap: 10px; margin-top: 18px; }
 #code { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 10px; background: var(--bg); color: var(--text); text-align: center; font: 700 24px ui-monospace, monospace; letter-spacing: .22em; }
 .error { color: var(--warn) !important; }
+.header-actions { display: flex; align-items: center; gap: 12px; }
+#tablet-view { position: fixed; inset: 0; z-index: 4; display: flex; flex-direction: column; background: #05080d; }
+#tablet-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 8px 14px; background: #0b111c; border-bottom: 1px solid var(--line); }
+#tablet-status { min-width: 0; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+#tablet-stage { flex: 1; min-height: 0; display: grid; place-items: center; overflow: hidden; touch-action: none; }
+#tablet-canvas { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; outline: none; touch-action: none; }
+#tablet-keys { position: fixed; left: 50%; bottom: 0; width: 2px; height: 2px; padding: 0; border: 0; opacity: .01; }
+#tablet-help { margin: 0; padding: 4px 12px; color: var(--muted); background: #0b111c; font-size: 12px; text-align: center; }
 @media (max-width: 760px) {
-  header { padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); }
+  header { gap: 8px; padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); }
+  .brand { gap: 7px; font-size: 15px; }
+  .brand img { width: 30px; height: 30px; }
+  .header-actions { gap: 6px; }
+  .connection { font-size: 11px; }
+  #open-tablet { min-height: 40px; padding: 8px 10px; }
   main { padding-top: 20px; }
   .grid { grid-template-columns: 1fr; }
   .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -94,7 +107,10 @@ h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); line-height: 1.15; }
 <div id="app" hidden>
   <header>
     <div class="brand"><img alt="" src="data:image/png;base64,%XPT_LOGO%">EFB-XP <span class="subtle">Remote</span></div>
-    <div class="connection" id="connection" data-state="connecting" role="status" aria-live="polite"><span class="dot"></span><span id="connection-label">Connecting</span></div>
+    <div class="header-actions">
+      <button id="open-tablet" class="secondary" type="button">Full tablet</button>
+      <div class="connection" id="connection" data-state="connecting" role="status" aria-live="polite"><span class="dot"></span><span id="connection-label">Connecting</span></div>
+    </div>
   </header>
   <main>
     <div class="intro">
@@ -125,16 +141,31 @@ h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); line-height: 1.15; }
         <p class="status-line" id="action-status" role="status" aria-live="polite"></p>
       </section>
     </div>
-    <p class="subtle">This remote client currently covers flight overview and Dispatch. Other EFB-XP apps remain available in the cockpit and popup.</p>
+    <p class="subtle">This overview is semantic. Choose Full tablet to operate any EFB-XP screen remotely.</p>
   </main>
 </div>
+<section id="tablet-view" hidden aria-label="Full EFB-XP tablet">
+  <div id="tablet-toolbar">
+    <span id="tablet-status" role="status" aria-live="polite">Waiting for the tablet picture...</span>
+    <button id="tablet-keyboard" class="secondary" type="button" hidden>Keyboard</button>
+    <button id="tablet-close" class="secondary" type="button">Flight overview</button>
+  </div>
+  <div id="tablet-stage"><canvas id="tablet-canvas" tabindex="0" aria-label="EFB-XP tablet. Use the mouse or touch; keyboard input is sent to the tablet."></canvas></div>
+  <textarea id="tablet-keys" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Typing"></textarea>
+  <p id="tablet-help">Mouse, touch, scroll and text entry control the tablet. Keep this page open while connected.</p>
+</section>
 )XPT",
 R"XPT(<script>
 (function () {
   'use strict';
-  var PAGE_VERSION = 5, SEMANTIC_VERSION = 1, TOKEN_KEY = 'efbxp.remote.token';
+  var PAGE_VERSION = 6, SEMANTIC_VERSION = 1, TOKEN_KEY = 'efbxp.remote.token';
+  var tabletMode = new URLSearchParams(location.search).get('view') === 'tablet';
   var socket = null, retryTimer = 0, retryDelay = 1000, shouldReconnect = true, state = null;
   var $ = function (id) { return document.getElementById(id); };
+  var tabletCanvas = $('tablet-canvas'), tabletContext = tabletCanvas.getContext('2d');
+  var tabletReady = false, tabletDecodeQueue = Promise.resolve(), physicalTyping = false;
+  var pendingMove = null, moveFrame = 0;
+  var tabletKeys = $('tablet-keys');
   var gate = $('gate'), app = $('app'), gateMsg = $('gate-message'), pairForm = $('pair-form'), code = $('code');
   var connection = $('connection'), connectionLabel = $('connection-label');
   function toBytes(values) { return new Uint8Array(values); }
@@ -165,6 +196,94 @@ R"XPT(<script>
     if (!socket || socket.readyState !== WebSocket.OPEN) { $('action-status').textContent = 'Not connected. Reconnect before sending an action.'; return; }
     var out = [65]; encodeVar(out, SEMANTIC_VERSION); encodeString(out, action); send(out);
     $('action-status').textContent = 'Sending request to EFB-XP...';
+  }
+  function navigateView(view) {
+    var next = new URL(location.href);
+    if (view === 'tablet') next.searchParams.set('view', 'tablet');
+    else next.searchParams.delete('view');
+    location.assign(next.href);
+  }
+  function showTablet() {
+    gate.hidden = true; app.hidden = false;
+    $('tablet-view').hidden = false; $('open-tablet').hidden = true;
+    setConnection('connected', 'Connected · full tablet');
+    $('tablet-status').textContent = 'Connected · waiting for the tablet picture...';
+    tabletCanvas.focus();
+  }
+  function tabletPoint(event) {
+    var rect = tabletCanvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    return [
+      Math.max(0, Math.min(65535, Math.round((event.clientX - rect.left) / rect.width * 65535))),
+      Math.max(0, Math.min(65535, Math.round((event.clientY - rect.top) / rect.height * 65535)))
+    ];
+  }
+  function sendPointer(kind, event) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    var point = tabletPoint(event);
+    if (!point) return;
+    var message = [73, kind | (event.pointerType === 'touch' ? 16 : 0), point[0] & 255, point[0] >> 8, point[1] & 255, point[1] >> 8];
+    if (kind === 0) {
+      pendingMove = message;
+      if (!moveFrame) moveFrame = requestAnimationFrame(function () {
+        moveFrame = 0;
+        if (pendingMove) send(pendingMove);
+        pendingMove = null;
+      });
+      return;
+    }
+    if (moveFrame) { cancelAnimationFrame(moveFrame); moveFrame = 0; }
+    if (pendingMove) send(pendingMove);
+    pendingMove = null;
+    send(message);
+  }
+  function sendTabletKey(kind, code) {
+    if (socket && socket.readyState === WebSocket.OPEN) send([73, kind, code & 255, (code >> 8) & 255]);
+  }
+  function setPhysicalTyping(on) {
+    if (physicalTyping === on) return;
+    physicalTyping = on;
+    $('tablet-keyboard').hidden = !on;
+    if (!on && document.activeElement === tabletKeys) tabletKeys.blur();
+  }
+  function focusPhysicalKeyboard() {
+    if (!physicalTyping) return;
+    tabletKeys.value = '';
+    tabletKeys.focus({ preventScroll: true });
+  }
+  function drawTabletFrame(bytes) {
+    if (bytes.length < 15) return;
+    var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    var width = view.getUint16(1, true), height = view.getUint16(3, true);
+    var x = view.getUint16(5, true), y = view.getUint16(7, true);
+    var partWidth = view.getUint16(9, true), partHeight = view.getUint16(11, true);
+    var key = (bytes[13] & 1) !== 0;
+    if (!width || !height || width > 4096 || height > 4096 || !partWidth || !partHeight ||
+        x + partWidth > width || y + partHeight > height || (key && (x !== 0 || y !== 0 || partWidth !== width || partHeight !== height))) return;
+    setPhysicalTyping((bytes[13] & 2) !== 0);
+    var jpeg = new Blob([bytes.subarray(14)], { type: 'image/jpeg' });
+    tabletDecodeQueue = tabletDecodeQueue.then(function () {
+      if (window.createImageBitmap) return createImageBitmap(jpeg);
+      return new Promise(function (resolve, reject) {
+        var image = new Image(), objectUrl = URL.createObjectURL(jpeg);
+        image.onload = function () { URL.revokeObjectURL(objectUrl); resolve(image); };
+        image.onerror = function () { URL.revokeObjectURL(objectUrl); reject(new Error('Invalid tablet image')); };
+        image.src = objectUrl;
+      });
+    }).then(function (image) {
+      if (key || tabletCanvas.width !== width || tabletCanvas.height !== height) {
+        tabletCanvas.width = width; tabletCanvas.height = height;
+        tabletContext.clearRect(0, 0, width, height);
+        tabletReady = key;
+      }
+      if (tabletReady) {
+        tabletContext.drawImage(image, x, y, partWidth, partHeight);
+        $('tablet-status').textContent = 'Connected · full tablet';
+      }
+      if (image.close) image.close();
+    }).catch(function () {
+      $('tablet-status').textContent = 'Could not decode a tablet image. Reconnect to try again.';
+    });
   }
   function safeText(id, value, fallback) { $(id).textContent = value === null || value === undefined || value === '' ? (fallback || '—') : String(value); }
   function number(value, suffix, digits) {
@@ -270,7 +389,9 @@ R"XPT(<script>
     var status = bytes[1], text = bytes.length > 2 ? messageText(bytes, 2) : '';
     if (status === 1) {
       if (text) { try { localStorage.setItem(TOKEN_KEY, text); } catch (e) {} }
-      subscribe(); retryDelay = 1000; showGate('Connected. Loading EFB-XP state...', false);
+      retryDelay = 1000;
+      if (tabletMode) showTablet();
+      else { subscribe(); showGate('Connected. Loading EFB-XP state...', false); }
     } else if (status === 0 || status === 4) {
       setConnection('connecting', 'Pairing required');
       showGate(status === 4 ? 'The code was incorrect. Tries left: ' + text : 'Enter the 6-digit pairing code shown in X-Plane under Settings → Local Connect.', true, status === 4);
@@ -297,6 +418,7 @@ R"XPT(<script>
       if (typeof event.data === 'string') { handleJson(event.data); return; }
       var bytes = new Uint8Array(event.data);
       if (bytes[0] === 104) handleHello(bytes);
+      else if (tabletMode && bytes[0] === 70) drawTabletFrame(bytes);
     };
     next.onclose = function () {
       if (socket !== next) return;
@@ -322,7 +444,60 @@ R"XPT(<script>
   });
   code.addEventListener('input', function () { code.value = code.value.replace(/\D/g, '').slice(0, 6); code.setCustomValidity(''); });
   $('fetch-plan').addEventListener('click', function () { request('dispatch.fetch'); });
+  $('open-tablet').addEventListener('click', function () { navigateView('tablet'); });
+  $('tablet-close').addEventListener('click', function () { navigateView('overview'); });
   $('retry').addEventListener('click', function () { window.location.reload(); });
+  tabletCanvas.addEventListener('pointermove', function (event) { sendPointer(0, event); });
+  tabletCanvas.addEventListener('pointerdown', function (event) {
+    event.preventDefault(); tabletCanvas.focus();
+    if (tabletCanvas.setPointerCapture) {
+      try { tabletCanvas.setPointerCapture(event.pointerId); } catch (e) {}
+    }
+    sendPointer(1, event);
+  });
+  tabletCanvas.addEventListener('pointerup', function (event) {
+    event.preventDefault(); sendPointer(2, event);
+    if (physicalTyping) focusPhysicalKeyboard();
+  });
+  tabletCanvas.addEventListener('pointercancel', function () { send([73, 6]); });
+  tabletCanvas.addEventListener('wheel', function (event) {
+    event.preventDefault();
+    if (event.deltaY) send([73, 3, event.deltaY < 0 ? 1 : 0]);
+  }, { passive: false });
+  function gameKey(event, down) {
+    var keys = { ArrowLeft: 0, ArrowRight: 1, ArrowUp: 2, ArrowDown: 3, a: 0, d: 1, w: 2, s: 3, A: 0, D: 1, W: 2, S: 3, ' ': 4 };
+    if (!tabletMode || event.target === tabletKeys || event.ctrlKey || event.metaKey || event.altKey || event.repeat) return false;
+    if (!Object.prototype.hasOwnProperty.call(keys, event.key)) return false;
+    send([73, 7, keys[event.key], down ? 1 : 0]);
+    return true;
+  }
+  window.addEventListener('keydown', function (event) {
+    if (gameKey(event, true) && event.key.indexOf('Arrow') === 0) { event.preventDefault(); return; }
+    if (!tabletMode || event.target === tabletKeys || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === 'Backspace' || event.key === 'Enter') {
+      event.preventDefault(); sendTabletKey(4, event.key === 'Backspace' ? 8 : 13);
+    } else if (event.key.length === 1) {
+      var code = event.key.charCodeAt(0);
+      if (code >= 32 && code < 127) { event.preventDefault(); sendTabletKey(5, code); }
+    }
+  });
+  window.addEventListener('keyup', function (event) {
+    if (gameKey(event, false)) event.preventDefault();
+  });
+  tabletKeys.addEventListener('input', function (event) {
+    var type = event.inputType || '';
+    if (type === 'deleteContentBackward') sendTabletKey(4, 8);
+    else if (type === 'insertLineBreak' || type === 'insertParagraph') sendTabletKey(4, 13);
+    else if (event.data) {
+      for (var i = 0; i < event.data.length; ++i) {
+        var code = event.data.charCodeAt(i);
+        if (code >= 32 && code < 127) sendTabletKey(5, code);
+      }
+    }
+    tabletKeys.value = '';
+  });
+  $('tablet-keyboard').addEventListener('click', focusPhysicalKeyboard);
+  window.addEventListener('blur', function () { if (tabletMode) send([73, 6]); });
   document.addEventListener('visibilitychange', function () { if (!document.hidden && (!socket || socket.readyState > WebSocket.OPEN)) connect(); });
   connect();
 }());
