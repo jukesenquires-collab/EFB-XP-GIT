@@ -11,6 +11,7 @@ DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 PrivilegesRequired=admin
+PrivilegesRequiredOverridesAllowed=commandline
 WizardStyle=modern
 OutputDir=@CMAKE_BINARY_DIR@/package
 OutputBaseFilename=EFB-XP-Setup
