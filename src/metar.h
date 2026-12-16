@@ -46,6 +46,7 @@ struct Report {
 
 // Parses a METAR (rawOb) or a D-ATIS text. Returns true if at least one weather element was recognised.
 bool parseReport(const std::string& text, Report& out, bool isAtis = false);
+bool parseMetarResponse(const std::string& expectedIcao, const std::string& text, Report& out);
 
 // Age of the report in seconds relative to `now` (0 if the time group is missing).
 double reportAgeSeconds(const Report& r, std::time_t now);

@@ -291,6 +291,21 @@ bool parseReport(const std::string& text, Report& r, bool isAtis) {
     return r.hasWind || r.hasVis || r.hasTemp || r.hasAltim || !r.clouds.empty() || r.clearSky;
 }
 
+bool parseMetarResponse(const std::string& expectedIcao, const std::string& text, Report& out) {
+    if (expectedIcao.size() != 4 ||
+        !std::all_of(expectedIcao.begin(), expectedIcao.end(), [](char c) { return c >= 'A' && c <= 'Z'; }))
+        return false;
+
+    Report parsed;
+    if (!parseReport(text, parsed) || parsed.icao != expectedIcao ||
+        parsed.day < 1 || parsed.day > 31 || parsed.hour < 0 || parsed.hour > 23 ||
+        parsed.minute < 0 || parsed.minute > 59)
+        return false;
+
+    out = parsed;
+    return true;
+}
+
 double reportAgeSeconds(const Report& r, std::time_t now) {
     if (r.hour < 0) return 0;
     std::tm g;
