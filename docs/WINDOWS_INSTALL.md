@@ -10,4 +10,6 @@ The Windows ZIP contains `EFB-XP-Setup.exe` and `EFB-XP-Remote.exe`.
 
 The launcher only opens HTTPS links to private IPv4 addresses. It does not install a certificate, disable browser certificate checks, or store the address or pairing token. The browser keeps the paired-device token in its local storage. Mouse, touch, scroll, and supported keyboard input are sent over the existing authenticated Local Connect WebSocket.
 
+Local Connect also retains its responsive semantic flight and Dispatch overview. The tablet view mirrors the current in-game screen and forwards supported input; it is a remote control surface, not a separate Windows implementation of every EFB-XP feature.
+
 Code signing is not configured for this project. The installer and launcher are unsigned, so Windows SmartScreen may display an unknown-publisher warning. This package has not been runtime-tested in X-Plane; installation and tablet interaction still need an X-Plane runtime check.
