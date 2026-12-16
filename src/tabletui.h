@@ -60,7 +60,7 @@ struct Settings {
     bool mapOutlines = false;     // coastlines, borders, states and provinces
     bool mapNavaids = true;       // VORs, NDBs and DMEs
     int wallpaper = 0;            // Display: the theme (0 navy .. 4 amber, from the logo's colours; 5 Noir, 6 Cloud, 7-9 the Customs)
-    struct CustomTheme { int bg = 0x2A3E5C, accent = 0x46A0FF; std::string picture; };   // colours 0xRRGGBB; a picture from plugins/XPTablet/backgrounds
+    struct CustomTheme { int bg = 0x2A3E5C, accent = 0x46A0FF; std::string picture; };   // colours 0xRRGGBB; a picture from Output/EFB-XP/backgrounds
     CustomTheme customs[3] = {{0x2A3E5C, 0x46A0FF, ""}, {0x2E5A3A, 0xF0A030, ""}, {0x4A2A52, 0xFF7AB0, ""}};   // the three Custom themes (7, 8, 9)
     int wallpaperBase = 0;        // the theme chosen before a seasonal one (it comes back when the season ends)
     std::string seasonalTold;     // the seasonal themes already announced ("index-year" items, space-separated)
@@ -238,7 +238,7 @@ struct BrowserState {
 // A pilot on VATSIM (the Map's traffic card): who, where, and the filed flight plan.
 // What is playing on the computer (Windows: the system's media controls; Linux: MPRIS players), from the host
 // the Documents page's folders, as the plugin labels its files and the page's filters look for them (one spelling for both)
-inline constexpr const char* kDocsFolderXPTablet = "EFB-XP Docs";
+inline constexpr const char* kDocsFolderEFBXP = "EFB-XP Docs";
 inline constexpr const char* kDocsFolderAviTab = "AviTab Charts";
 
 struct MediaState {
@@ -548,7 +548,7 @@ struct SimState {
     bool mac = false;             // macOS: no media controls (no Music app, no Media settings)
     MediaState media;
     float fps = 0;                // X-Plane's frame rate
-    std::vector<std::string> backgroundFiles;   // the pictures in plugins/XPTablet/backgrounds (for a Custom theme)
+    std::vector<std::string> backgroundFiles;   // the pictures in Output/EFB-XP/backgrounds (for a Custom theme)
     std::string backgroundsFolder;              // that folder (to tell the user)
     ImTextureID bgTex = 0;        // the Custom theme's picture, loaded (bgPicture: which), 0 none
     int bgW = 0, bgH = 0;
@@ -696,7 +696,7 @@ bool arcadeOnScreen();                  // an arcade game is showing (its pictur
 void gameKeyEvent(int key, bool down);  // the arcade games: 0 left, 1 right, 2 up, 3 down, 4 the action (Space), pressed or let go
 void tabletKey(int code, bool isChar);   // code: a character, or 8 (back) / 13 (enter)
 // The Notes page's contents, kept between sessions by the host
-std::string logbookToText();   // the logbook's flights, one a line (saved by the host: Output/XPTablet/logbook.txt)
+std::string logbookToText();   // the logbook's flights, one a line (saved by the host: Output/EFB-XP/logbook.txt)
 void logbookFromText(const std::string& text);
 bool takeLogbookChanged();
 void setSeasonalPreview(bool all);

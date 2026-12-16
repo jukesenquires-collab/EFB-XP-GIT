@@ -1,5 +1,5 @@
 // macOS, on GitHub's Mac (build.yml): the two helper apps really started and working, without X-Plane.
-//   mac_smoke media                                     XPTablet Media.app (beside this program) started through Launch Services,
+//   mac_smoke media                                     EFB-XP Media.app (beside this program) started through Launch Services,
 //                                                       answering in the shared memory
 //   mac_smoke browser <xptbrowser> <framework> <profile> xptbrowser.app with a Chromium Embedded Framework (the same CEF version as
 //                                                       X-Plane's): a page drawn, its picture received
@@ -21,7 +21,7 @@ namespace {
 double since(std::chrono::steady_clock::time_point t0) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); }
 
 int media() {
-    if (!xpt::media::platform::init()) { std::printf("FAIL: media: not started (XPTablet Media.app beside this program?)\n"); return 1; }
+    if (!xpt::media::platform::init()) { std::printf("FAIL: media: not started (EFB-XP Media.app beside this program?)\n"); return 1; }
     const std::string name = std::string("/") + xptm::shmName() + "_" + std::to_string((long)getpid());
     const int fd = shm_open(name.c_str(), O_RDWR, 0600);
     if (fd < 0) { std::printf("FAIL: media: no shared memory\n"); return 1; }

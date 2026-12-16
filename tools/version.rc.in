@@ -1,4 +1,4 @@
-// Windows' file details for XPTablet's programs (Properties, Details): who made it, what it is, its version. Filled in by CMake
+// Windows' file details for EFB-XP's programs (Properties, Details): who made it, what it is, its version. Filled in by CMake
 // from src/version.h. Unsigned programs without them look more like malware to virus scanners' guesswork.
 #include <winver.h>
 
@@ -21,7 +21,7 @@ BEGIN
             VALUE "InternalName", "@XPT_NAME@"
             VALUE "LegalCopyright", "Copyright (C) 2026 Alpine Aviation"
             VALUE "OriginalFilename", "@XPT_FILE@"
-            VALUE "ProductName", "XPTablet"
+            VALUE "ProductName", "EFB-XP"
             VALUE "ProductVersion", "@XPT_VERSION_STR@"
         END
     END

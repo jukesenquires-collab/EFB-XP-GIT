@@ -1,9 +1,9 @@
-// XPTablet - the plugin. Puts the tablet (src/tabletui.cpp) in two places:
-//   * on the aircraft's own cockpit tablet, in the area of the 3-D panel texture the aircraft reserved for AviTab. XPTablet speaks
+// EFB-XP - the plugin. Puts the tablet (src/tabletui.cpp) in two places:
+//   * on the aircraft's own cockpit tablet, in the area of the 3-D panel texture the aircraft reserved for AviTab. EFB-XP speaks
 //     the interface aircraft already use for that: the AviTab.json file in the aircraft folder, the avitab/panel_* datarefs and the
 //     AviTab/* commands. So it appears where AviTab would, with no change to the aircraft.
 //   * in a floating window (also a VR window), for aircraft without a tablet.
-// If AviTab itself is installed and running, XPTablet leaves that interface to it and only offers the window.
+// If AviTab itself is installed and running, EFB-XP leaves that interface to it and only offers the window.
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -42,6 +42,8 @@
 #include "aptdat.h"
 #include "samscan.h"
 #include "crashlog.h"
+#include "efb_identity.h"
+#include "efb_storage.h"
 #include "guard.h"
 #include "clipboard.h"
 #include "navdata.h"
@@ -175,13 +177,27 @@ static_assert(offsetof(XgseEmbedRequest, handled) == 44 && offsetof(XgseEmbedReq
 
 namespace {
 
+std::mutex g_logMutex;
+std::string g_logFilePath;
+std::atomic<bool> g_logFailureReported{false};
+
 void logMsg(const char* fmt, ...) {
     char buf[1024];
     va_list ap;
     va_start(ap, fmt);
     std::vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    XPLMDebugString((std::string("[EFB-XP] ") + buf + "\n").c_str());
+    const std::string line = std::string("[EFB-XP] ") + buf + "\n";
+    XPLMDebugString(line.c_str());
+    if (g_logFilePath.empty()) return;
+    std::lock_guard<std::mutex> lock(g_logMutex);
+    FILE* f = std::fopen(g_logFilePath.c_str(), "ab");
+    if (f) {
+        std::fwrite(line.data(), 1, line.size(), f);
+        std::fclose(f);
+    } else if (!g_logFailureReported.exchange(true)) {
+        XPLMDebugString("[EFB-XP] cannot write Output/EFB-XP/logs/efbxp.log\n");
+    }
 }
 
 // ---- C++ errors in X-Plane's callbacks: caught and logged, and the tablet carries on. Uncaught, one would end X-Plane on the spot
@@ -292,7 +308,7 @@ unsigned g_texChanges = 0;           // counts the pictures given to the graphic
 double g_lastDeviceDown = -1, g_lastSimDown = -1;   // when a device, and the sim's own mouse, last pressed on the tablet
 double g_remotePointerUntil = -1;    // a device's pointer has the tablet until then (the sim's own pointer waits)
 bool g_captureClicks = true;   // AviTab.json's panel/disable_capture_window turns this off (the aircraft sends AviTab/click_left itself)
-bool g_tookAviTabSig = false;   // XPTablet runs under AviTab's plugin signature (AviTab not installed)
+bool g_tookAviTabSig = false;   // compatibility adapter: use AviTab's signature only when AviTab is absent
 bool g_ownsAviTab = false;     // we registered the avitab/* datarefs and AviTab/* commands (AviTab itself is not running)
 bool g_aviTabRunning = false;
 
@@ -424,13 +440,21 @@ bool isToLissAircraft() {
     return false;
 }
 
-// ---- settings, kept in Output/preferences/XPTablet.prf ---------------------------------------------------------------------------------
+void makeDirs(const std::string& path);
+
+xpt::storage::Paths storagePaths() {
+    char sys[2048] = "";
+    XPLMGetSystemPath(sys);
+    const char* separator = XPLMGetDirectorySeparator();
+    return xpt::storage::resolve(sys, separator && separator[0] ? separator[0] : '\0');
+}
+
+// EFB-XP state lives only under Output/EFB-XP; XPTablet preferences are never read or imported.
 std::string settingsPath() {
-    char p[2048] = "";
-    XPLMGetPrefsPath(p);   // .../Output/preferences/Set X-Plane.prf
-    std::string s = p;
-    const size_t cut = s.find_last_of("/\\");
-    return cut == std::string::npos ? std::string() : s.substr(0, cut + 1) + "XPTablet.prf";
+    const xpt::storage::Paths paths = storagePaths();
+    if (paths.root.empty()) return {};
+    makeDirs(paths.root);
+    return paths.settingsFile;
 }
 std::string g_savedSettings;   // the settings as last read or written, so a change of any kind is seen and saved
 void loadSettings() {
@@ -452,69 +476,6 @@ void saveSettings() {
     if (std::rename(tmp.c_str(), path.c_str()) != 0) { logMsg("cannot replace %s", path.c_str()); return; }
     g_savedSettings = text;
 }
-// ---- the update check: once a session, the version on the SkunkCrafts Updater's release (the cfg the updater app reads); newer
-// than this one, a notification says so (once, after start-up), as WXPlane does
-std::thread g_updTh;
-std::atomic<bool> g_updCancel{false};
-std::mutex g_updM;
-std::string g_updVersion;   // the newer version, "" when none (guarded by g_updM)
-bool g_updChecked = false, g_updShown = false;
-bool versionNewer(const std::string& a, const std::string& b) {   // a > b, compared number by number ("0.10" > "0.9.2")
-    auto parts = [](const std::string& v) {
-        std::vector<long> p; long n = -1;
-        for (char c : v) { if (std::isdigit((unsigned char)c)) n = (n < 0 ? 0 : n) * 10 + (c - '0'); else if (c == '.') { p.push_back(n < 0 ? 0 : n); n = -1; } else break; }
-        if (n >= 0) p.push_back(n);
-        return p;
-    };
-    const std::vector<long> pa = parts(a), pb = parts(b);
-    for (size_t i = 0; i < std::max(pa.size(), pb.size()); ++i) {
-        const long x = i < pa.size() ? pa[i] : 0, y = i < pb.size() ? pb[i] : 0;
-        if (x != y) return x > y;
-    }
-    return false;
-}
-void updateCheckStart() {
-    if (g_updChecked) return;
-    g_updChecked = true;
-    return;   // EFB-XP: no update check (it read XPTablet's own release feed, and would offer to replace this build with the original)
-    g_updCancel = false;
-    g_updTh = std::thread(xpt::guarded("update check", []() {
-        std::string body, err;
-        long status = 0;
-        const std::string url = "https://raw.githubusercontent.com/domvid2005/XPTablet/refs/heads/release/XPTablet/skunkcrafts_updater.cfg";
-        if (!wx::httpGetCancellable(url, "", body, status, err, 15, 64 * 1024, &g_updCancel) || status != 200) {
-            if (!g_updCancel) logMsg("update check: could not read the SkunkCrafts release (%s)", err.empty() ? ("HTTP " + std::to_string(status)).c_str() : err.c_str());
-            return;
-        }
-        std::string ver;
-        size_t at = body.find("version|");
-        if (at != std::string::npos) {
-            at += 8;
-            const size_t e = body.find_first_of("\r\n", at);
-            ver = body.substr(at, e == std::string::npos ? std::string::npos : e - at);
-            while (!ver.empty() && std::isspace((unsigned char)ver.back())) ver.pop_back();
-        }
-        if (ver.empty()) { logMsg("update check: no version in the SkunkCrafts release"); return; }
-        if (versionNewer(ver, XPT_VERSION)) {
-            { std::lock_guard<std::mutex> lk(g_updM); g_updVersion = ver; }
-            logMsg("update check: XPTablet %s is available on the SkunkCrafts Updater (this is %s)", ver.c_str(), XPT_VERSION);
-        } else logMsg("update check: up to date (%s; the SkunkCrafts release is %s)", XPT_VERSION, ver.c_str());
-    }));
-}
-void updateCheckStop() {
-    g_updCancel = true;
-    if (g_updTh.joinable()) g_updTh.join();
-}
-// (each frame) the notification, once: after the tablet has started up
-void updateNotify() {
-    if (g_updShown) return;
-    std::string v;
-    { std::lock_guard<std::mutex> lk(g_updM); v = g_updVersion; }
-    if (v.empty()) return;
-    g_updShown = true;
-    xpt::notify("Update available", "XPTablet " + v + " is ready in the SkunkCrafts Updater (this is " XPT_VERSION ")", xpt::APP_SETTINGS);
-}
-
 extern "C" const unsigned char xpt_asset_notify[];   // the notification chime: 16-bit mono PCM at 48 kHz (assets/notify_48k_mono.pcm)
 extern "C" const unsigned int xpt_asset_notify_size;
 // The chime, through X-Plane's own sound (its interface bus), at Settings, Media's volume: once for each new notification (and Test)
@@ -539,7 +500,7 @@ void saveSettingsIfChanged(float dt) {
     if (xpt::settingsToText() != g_savedSettings) saveSettings();
 }
 
-// The aircraft top views: shapes/aircraft_shapes.txt next to the platform folders (XPTablet/<platform>/XPTablet.xpl).
+// The aircraft top views: shapes/aircraft_shapes.txt beside EFB-XP's platform folder (EFB-XP/<platform>/EFB-XP.xpl).
 void loadShapesFile() {
     char path[2048] = "";
     XPLMGetPluginInfo(XPLMGetMyID(), nullptr, path, nullptr, nullptr);
@@ -558,8 +519,8 @@ void loadAircraftConfig() {
     g_captureClicks = true;
     const std::string dir = aircraftDir();
     if (dir.empty()) return;
-    // XPTablet.json (same layout) wins, so an aircraft or a user can give XPTablet its own area; then AviTab's file
-    for (const char* name : {"XPTablet.json", "AviTab.json", "avitab.json", "Avitab.json"}) {
+    // EFB-XP.json is private configuration; AviTab's files remain an explicit aircraft-display compatibility adapter.
+    for (const char* name : {"EFB-XP.json", "AviTab.json", "avitab.json", "Avitab.json"}) {
         std::string text;
         if (!readFile(dir + name, text)) continue;
         wx::Json j;
@@ -735,7 +696,7 @@ void makeDirs(const std::string& path) {
 #endif
     }
 }
-std::string pluginFolder() {   // .../plugins/XPTablet (the platform folder's parent)
+std::string pluginFolder() {   // .../plugins/EFB-XP (the platform folder's parent)
     char path[2048] = "";
     XPLMGetPluginInfo(XPLMGetMyID(), nullptr, path, nullptr, nullptr);
     std::string p = path;
@@ -788,7 +749,9 @@ void browserStart() {
     if (cef.empty()) { b.status = -3; b.message = "X-Plane's Chromium (libcef) was not found under Resources/dlls/64/cef."; logMsg("browser: %s", b.message.c_str()); return; }
   #endif
     if (!fileExists(helper)) { b.status = -1; b.message = "xptbrowser is missing from the plugin folder; reinstall EFB-XP."; logMsg("browser: %s not found", helper.c_str()); return; }
-    const std::string out = root + "Output/XPTablet/browser";
+    const xpt::storage::Paths paths = storagePaths();
+    const std::string out = paths.browserProfileDir;
+    if (out.empty()) { b.status = -1; b.message = "X-Plane's system path is unavailable."; logMsg("browser: %s", b.message.c_str()); return; }
     makeDirs(out);
     std::string err;
     if (!xpt::browser::start(helper, cef, out, err)) { b.status = -1; b.message = err; logMsg("browser: %s", err.c_str()); return; }
@@ -948,14 +911,16 @@ ImTextureID tileTexture(int src, int z, int x, int y, bool request) {
 
 void mapStart() {
     if (g_mapStarted) return;
+    const xpt::storage::Paths paths = storagePaths();
+    if (paths.tileCacheDir.empty()) { logMsg("map: X-Plane's system path is unavailable; tile cache not started"); return; }
     g_mapStarted = true;
+    makeDirs(paths.tileCacheDir);
+    xpt::tiles::start(paths.tileCacheDir);
     char sys[2048] = "";
     XPLMGetSystemPath(sys);
     const std::string root = sys;
-    makeDirs(root + "Output/XPTablet/tiles/");
-    xpt::tiles::start(root + "Output/XPTablet/tiles");
     xpt::aptdat::start(root);   // (the navaids, fixes and airways: once the Map is opened, navStart)
-    logMsg("map: tiles cached in Output/XPTablet/tiles; reading X-Plane's airports");
+    logMsg("map: tiles cached in Output/EFB-XP/tiles; reading X-Plane's airports");
 }
 // X-Plane's navaids, fixes and airways (tens of megabytes): read when the Map is first opened, not at the start; with Reduced Memory
 // Use put away again (with the map's tile textures) once the Map has not been on screen for 5 minutes
@@ -1405,27 +1370,25 @@ void dataInfoStep() {
     d.push_back({"Navaids", source + " (" + cycleLabel + ")"});
     const std::string oa = xpt::ourairports::status();
     d.push_back({"Airport facts", xpt::ourairports::ready() ? "OurAirports, kept a month" : !g_ourAirportsStarted ? "OurAirports: when the Airports page opens" : oa});
-    d.push_back({"Map tiles", "OpenStreetMap / Esri, kept a month in Output/XPTablet/tiles"});
+    d.push_back({"Map tiles", "OpenStreetMap / Esri, kept a month in Output/EFB-XP/tiles"});
     d.push_back({"Weather", "X-Plane's own; METARs from X-Plane (or NOAA online, as chosen on the Weather page)"});
-    d.push_back({"Documents", "Output/XPTablet/Documents, the aircraft's folder, AviTab's charts"});
+    d.push_back({"Documents", "Output/EFB-XP/Documents, the aircraft's folder, AviTab's charts"});
 }
 
 void browserStop();
 void resetBrowserData() {   // the helper quits first (it holds the files open); the next page shown starts it on an empty profile
     browserStop();
-    char sys[2048] = "";
-    XPLMGetSystemPath(sys);
+    const xpt::storage::Paths paths = storagePaths();
     std::error_code ec;
-    const auto n = std::filesystem::remove_all(std::filesystem::u8path(std::string(sys) + "Output/XPTablet/browser"), ec);
+    const auto n = paths.browserProfileDir.empty() ? 0 : std::filesystem::remove_all(std::filesystem::u8path(paths.browserProfileDir), ec);
     logMsg("browser: profile erased (%d files)%s%s", (int)n, ec ? ", " : "", ec ? ec.message().c_str() : "");
 }
 
 void clearTileCache() {
-    char sys[2048] = "";
-    XPLMGetSystemPath(sys);
+    const xpt::storage::Paths paths = storagePaths();
     std::error_code ec;
-    const auto n = std::filesystem::remove_all(std::filesystem::u8path(std::string(sys) + "Output/XPTablet/tiles"), ec);
-    makeDirs(std::string(sys) + "Output/XPTablet/tiles/");
+    const auto n = paths.tileCacheDir.empty() ? 0 : std::filesystem::remove_all(std::filesystem::u8path(paths.tileCacheDir), ec);
+    if (!paths.tileCacheDir.empty()) makeDirs(paths.tileCacheDir);
     logMsg("map: %d cached tiles removed", (int)n);
 }
 
@@ -1691,11 +1654,15 @@ void airportsStep(const xpt::Actions& act) {
     if (!act.airportsShown && !(act.mapShown && !act.airportOpen.empty())) return;   // the Airports page, or an airport's card on the map
     if (!g_mapStarted) mapStart();   // the index lives with the map's
     if (!g_ourAirportsStarted) {
-        g_ourAirportsStarted = true;
-        char sys[2048] = "";
-        XPLMGetSystemPath(sys);
-        makeDirs(std::string(sys) + "Output/XPTablet/");
-        xpt::ourairports::start(std::string(sys) + "Output/XPTablet/ourairports");
+        const xpt::storage::Paths paths = storagePaths();
+        if (!paths.root.empty()) {
+            makeDirs(paths.root);
+            xpt::ourairports::start(paths.ourAirportsDir);
+            g_ourAirportsStarted = true;
+        } else {
+            static bool warned = false;
+            if (!warned) { warned = true; logMsg("airport facts: X-Plane's system path is unavailable; cache not started"); }
+        }
     }
     // the list: the search's results, or the nearest airports (every few seconds, as the aircraft moves)
     bool indexing = false;
@@ -1726,7 +1693,7 @@ void airportsStep(const xpt::Actions& act) {
 }
 
 // ---- the Documents page ------------------------------------------------------------------------------------------------------------
-// PDFs and pictures from plugins/XPTablet/docs, Output/XPTablet/Documents and AviTab's charts folder. Pictures are read on a thread.
+// PDFs and pictures from the bundled EFB-XP docs, Output/EFB-XP/Documents and AviTab's charts folder.
 std::mutex g_docMx;
 bool g_docReady = false;
 std::string g_docPath, g_docError;
@@ -1744,14 +1711,15 @@ void listDocuments() {
     char sys[2048] = "";
     XPLMGetSystemPath(sys);
     const std::string root = sys;
-    const std::string mine = root + "Output/XPTablet/Documents";
+    const std::string mine = storagePaths().documentsDir;
+    if (mine.empty()) { g_docError = "X-Plane's system path is unavailable."; return; }
     makeDirs(mine + "/");
     struct Where { std::string path, label; int depth; };
-    // the docs folder in XPTablet's own folder first (made when missing), then the older Output one; the aircraft's folder is no
+    // the docs folder in EFB-XP's plugin folder first (made when missing), then the user's Output folder; the aircraft's folder is no
     // longer looked in (its manuals filled the list)
     const std::string docs = pluginFolder() + "/docs";
     makeDirs(docs + "/");
-    std::vector<Where> where = {{docs, xpt::kDocsFolderXPTablet, 8}, {mine, xpt::kDocsFolderXPTablet, 8}};   // (the page's filters' own spelling: 2026-11-27, "docs" showed nothing)
+    std::vector<Where> where = {{docs, xpt::kDocsFolderEFBXP, 8}, {mine, xpt::kDocsFolderEFBXP, 8}};   // (the page's filters' own spelling: 2026-11-27, "docs" showed nothing)
     if (fs::exists(fs::u8path(root + "Resources/plugins/AviTab/charts"))) where.push_back({root + "Resources/plugins/AviTab/charts", xpt::kDocsFolderAviTab, 8});
     for (const Where& w : where) {
         d.folders.push_back(w.path);
@@ -1878,11 +1846,12 @@ void docsStep(const xpt::Actions& act) {
     std::vector<uint8_t>().swap(g_docPixels);
 }
 
-// ---- a Custom theme's picture: from plugins/XPTablet/backgrounds (listed when asked), loaded when the theme wants it --------------
+// ---- a Custom theme's picture: from EFB-XP's independent backgrounds folder -----------------------------------------------
 int g_bgTex = 0;
 void backgroundStep(const xpt::Actions& act) {
     namespace fs = std::filesystem;
-    const std::string dir = pluginFolder() + "/backgrounds";
+    const std::string dir = storagePaths().backgroundsDir;
+    if (dir.empty()) return;
     static bool listed = false;
     if (act.backgroundsList || !listed) {
         listed = true;
@@ -1932,17 +1901,17 @@ void backgroundStep(const xpt::Actions& act) {
 }
 
 // ---- the Checklists page: the aircraft's own checklist, if it has one ------------------------------------------------------------
-// Output/XPTablet/Checklists/<ICAO>.txt, or xptablet_checklist.txt in the aircraft's folder ("# Section", then "Item | VALUE" lines).
+// Output/EFB-XP/Checklists/<ICAO>.txt, or efbxp_checklist.txt in the aircraft's folder ("# Section", then "Item | VALUE" lines).
 void loadChecklist() {
     g_sim.checklistText.clear();
     g_sim.checklistSource.clear();
-    char sys[2048] = "";
-    XPLMGetSystemPath(sys);
-    makeDirs(std::string(sys) + "Output/XPTablet/Checklists/");
+    const xpt::storage::Paths paths = storagePaths();
+    if (paths.checklistsDir.empty()) return;
+    makeDirs(paths.checklistsDir);
     std::vector<std::pair<std::string, std::string>> cands;
-    if (!g_sim.acfIcao.empty()) cands.push_back({std::string(sys) + "Output/XPTablet/Checklists/" + g_sim.acfIcao + ".txt", "Checklists/" + g_sim.acfIcao + ".txt"});
+    if (!g_sim.acfIcao.empty()) cands.push_back({paths.checklistsDir + XPLMGetDirectorySeparator() + g_sim.acfIcao + ".txt", "Checklists/" + g_sim.acfIcao + ".txt"});
     const std::string acf = aircraftDir();
-    if (!acf.empty()) cands.push_back({acf + "xptablet_checklist.txt", "the aircraft's xptablet_checklist.txt"});
+    if (!acf.empty()) cands.push_back({acf + "efbxp_checklist.txt", "the aircraft's efbxp_checklist.txt"});
     for (const auto& c : cands) if (readFile(c.first, g_sim.checklistText)) { g_sim.checklistSource = "From " + c.second; return; }
     // the Airbus types: the bundled checklists (FlightGear A320-family, GPL-2), the lines for this type and its engine
     static const char* const kAirbus[] = {"A319", "A320", "A20N", "A321", "A21N", "A339", "A333", "A346"};
@@ -1971,28 +1940,29 @@ void loadChecklist() {
     g_sim.checklistSource = "Airbus checklists (FlightGear A320-family, GPL-2)" + (engName.empty() ? std::string() : "  \xC2\xB7  " + engName);
 }
 
-// ---- Notes: kept in Output/preferences/XPTablet_notes.txt --------------------------------------------------------------------------
-std::string notesPath() { const std::string s = settingsPath(); return s.empty() ? s : s.substr(0, s.size() - 4) + "_notes.txt"; }
+// ---- Notes: kept in Output/EFB-XP/notes.txt ------------------------------------------------------------------------------------
+std::string notesPath() { return storagePaths().notesFile; }
 void loadNotes() { std::string t; if (readFile(notesPath(), t)) xpt::notesFromText(t); }
 void saveNotes() {
-    FILE* f = std::fopen(notesPath().c_str(), "wb");
+    const std::string path = notesPath();
+    if (path.empty()) return;
+    makeDirs(storagePaths().root);
+    FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return;
     const std::string t = xpt::notesToText();
     std::fwrite(t.data(), 1, t.size(), f);
     std::fclose(f);
 }
 
-// ---- Logbook: kept in Output/XPTablet/logbook.txt -------------------------------------------------------------------------------
-std::string logbookPath() { char sys[1024] = {0}; XPLMGetSystemPath(sys); return std::string(sys) + "Output" + XPLMGetDirectorySeparator() + "XPTablet" + XPLMGetDirectorySeparator() + "logbook.txt"; }
+// ---- Logbook: kept in Output/EFB-XP/logbook.txt --------------------------------------------------------------------------------
+std::string logbookPath() { return storagePaths().logbookFile; }
 void loadLogbook() { std::string t; if (readFile(logbookPath(), t)) xpt::logbookFromText(t); }
 void saveLogbook() {
-    std::string sys = logbookPath(); const std::string dir = sys.substr(0, sys.find_last_of("/\\"));
-#if defined(_WIN32)
-    CreateDirectoryA(dir.c_str(), nullptr);
-#else
-    mkdir(dir.c_str(), 0755);
-#endif
-    FILE* f = std::fopen(sys.c_str(), "wb"); if (!f) return;
+    const std::string path = logbookPath();
+    if (path.empty()) return;
+    const std::string dir = path.substr(0, path.find_last_of("/\\"));
+    makeDirs(dir);
+    FILE* f = std::fopen(path.c_str(), "wb"); if (!f) return;
     const std::string t = xpt::logbookToText(); std::fwrite(t.data(), 1, t.size(), f); std::fclose(f);
 }
 
@@ -2326,10 +2296,9 @@ void ensureFrame() {
         const bool world = act.mapShown && xpt::settings().mapTraffic && xpt::settings().mapTrafficSource == 1;
         // VATSIM's controllers: for the Airports page, the Map's ATC layer, and the notifications for the flight's airports
         const bool atc = act.airportsShown || (act.mapShown && (xpt::settings().mapVatsimAtc || xpt::settings().mapAirspaces)) || (xpt::settings().vatsimAtcNotes && g_sim.plan.loaded);
-        if (act.mapShown && xpt::settings().mapAirspaces) {   // VATSIM's airspaces: read once (kept a week in Output/XPTablet/vatspy)
-            char sys[2048] = "";
-            XPLMGetSystemPath(sys);
-            xpt::airspace::start(std::string(sys) + "Output/XPTablet/vatspy");
+        if (act.mapShown && xpt::settings().mapAirspaces) {   // VATSIM's airspaces: read once (kept a week in Output/EFB-XP/vatspy)
+            const xpt::storage::Paths paths = storagePaths();
+            if (!paths.airspaceDir.empty()) xpt::airspace::start(paths.airspaceDir);
             g_sim.map.airspaces = xpt::airspace::get(g_sim.map.airspaceStatus);
         }
         xpt::vatsim::want((act.mapShown && !act.trafficSelected.empty()) || world || atc);
@@ -2915,7 +2884,7 @@ void regFloat(const std::string& name, float (*rd)(void*), void (*wr)(void*, flo
                                                   nullptr, nullptr, ref, ref));
 }
 
-// The interface aircraft use to place and switch the tablet. prefix "avitab" (when AviTab is not there) and always "xptablet".
+// EFB-XP owns efbxp/*; xptablet/* and avitab/* remain explicit compatibility namespaces for existing integrations.
 void registerDatarefs(const std::string& prefix) {
     regInt(prefix + "/panel_left", &g_panelLeft, true);
     regInt(prefix + "/panel_bottom", &g_panelBottom, true);
@@ -2925,9 +2894,9 @@ void registerDatarefs(const std::string& prefix) {
     regInt(prefix + "/panel_powered", &g_panelPowered, true);
     regFloat(prefix + "/brightness", getFloat, setBrightness, &g_brightness);
     regIntFn(prefix + "/is_in_menu", prefix == "avitab" ? getInMenuAsAviTab : getInMenu);
-    // 1 when XPTablet provides AviTab's interface (AviTab is not installed). WXPlane reads it: it then leaves the tablet's screen
+    // 1 when EFB-XP provides AviTab's interface (AviTab is not installed). WXPlane reads it to avoid drawing over the EFB.
     // alone and shows on the Weather page, instead of drawing over the screen as it does on AviTab.
-    if (prefix == "xptablet") regIntFn(prefix + "/owns_avitab", getOwnsAviTab);
+    if (prefix == xpt::identity::kDatarefPrefix || prefix == "xptablet") regIntFn(prefix + "/owns_avitab", getOwnsAviTab);
     // the map app's position: filled in when the map exists
     regFloat(prefix + "/map/latitude", getMapLat, nullptr, nullptr);
     regFloat(prefix + "/map/longitude", getMapLon, nullptr, nullptr);
@@ -2938,7 +2907,7 @@ void registerDatarefs(const std::string& prefix) {
 enum { CMD_TOGGLE, CMD_HOME, CMD_CLICK, CMD_WHEEL_UP, CMD_WHEEL_DOWN, CMD_NOP, CMD_PLANE_DOCS, CMD_MAP0 = 50, CMD_APP0 = 100 };
 
 int onCommand(XPLMCommandRef cmd, XPLMCommandPhase phase, void* ref) {
-    xpt::crashlog::In crashIn_("a command of XPTablet");
+    xpt::crashlog::In crashIn_("an EFB-XP command");
     const int id = (int)(intptr_t)ref;
     {   // the first of them in the log (how an aircraft works its tablet: its own pages in turn with this one)
         static int logged = 0;
@@ -4098,13 +4067,17 @@ void localConnectStep() {
         if (!xpt::isPrivateIPv4(ip)) ip.clear();   // (never on an address the internet can reach)
         if (ip != servedIp) {
             halt();
-            servedIp = ip;
+            servedIp.clear();
             if (!ip.empty()) {
-                char sys[2048] = "";
-                XPLMGetSystemPath(sys);
+                const xpt::storage::Paths paths = storagePaths();
+                if (paths.localConnectDir.empty()) {
+                    logMsg("local connect: X-Plane's system path is unavailable; server not started");
+                    return;
+                }
+                servedIp = ip;
                 xpt::localserver::Config c;
                 c.bindIp = ip; c.port = 8443;
-                c.dataDir = std::string(sys) + "Output/XPTablet/localconnect";
+                c.dataDir = paths.localConnectDir;
                 for (const char* piece : xpt::kLocalPage) c.page += piece;
                 for (auto [mark, png] : { std::pair{std::string("%XPT_ICON%"), xpt::kLocalIconPng}, std::pair{std::string("%XPT_LOGO%"), xpt::kLocalLogoPng} })
                     for (std::size_t at; (at = c.page.find(mark)) != std::string::npos;) c.page.replace(at, mark.size(), png);
@@ -4327,8 +4300,6 @@ float flightLoop(float dt, float, int, void*) {
     saveSettingsIfChanged(sec);
     xpt::crashlog::here("the flight loop: chimeStep");
     chimeStep();
-    xpt::crashlog::here("the flight loop: updateNotify");
-    updateNotify();
     if (xpt::takeNotesChanged()) saveNotes();
     if (xpt::takeLogbookChanged()) saveLogbook();
     if (g_drZulu) g_sim.zuluSec = (int)XPLMGetDataf(g_drZulu);
@@ -4385,10 +4356,10 @@ float flightLoop(float dt, float, int, void*) {
 
 PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
     std::strcpy(outName, "EFB-XP");
-    // With AviTab not installed, XPTablet answers to AviTab's plugin signature too: some aircraft look for AviTab by it and, not
+    // With AviTab not installed, EFB-XP can answer to AviTab's plugin signature as a compatibility adapter: some aircraft look for it and, not
     // finding it, never switch it off for their own tablet pages (the Aerobask DA42: its other tabs could not be reached, 2026-11-26;
     // it never touches avitab/panel_enabled without it). AviTab loads before us (plugin folders load in name order); its folder
-    // is looked for too, in case. Other plugins tell XPTablet by its xptablet/ datarefs (WXPlane does).
+    // is looked for too, in case. Otherwise EFB-XP uses its unique signature; integrations can use the xptablet/* compatibility aliases.
     {
         const bool aviTabThere = XPLMFindPluginBySignature(kAviTabSignature) != XPLM_NO_PLUGIN_ID || XPLMFindDataRef("avitab/panel_enabled") != nullptr;
         bool aviTabFolder = false;
@@ -4400,25 +4371,32 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
                 aviTabFolder = aviTabFolder || std::filesystem::exists(std::filesystem::u8path(std::string(sys) + "Resources/plugins/" + name), ec);
         }
         g_tookAviTabSig = !aviTabThere && !aviTabFolder;
-        std::strcpy(outSig, g_tookAviTabSig ? kAviTabSignature : "com.alpineaviation.xptablet");
+        std::strcpy(outSig, g_tookAviTabSig ? kAviTabSignature : xpt::identity::kPluginSignature);
     }
     std::strcpy(outDesc, "EFB-XP " XPT_VERSION " - the cockpit tablet (a personal build of XPTablet by Alpine Aviation)");
     XPLMEnableFeature("XPLM_USE_NATIVE_PATHS", 1);
+    const xpt::storage::Paths paths = storagePaths();
+    if (!paths.root.empty()) {
+        makeDirs(paths.logsDir);
+        g_logFilePath = paths.runtimeLogFile;
+    }
     {   // a crash's record (Windows): written as it happens; the last session's, if any, put in the log now
-        char sys[2048] = "";
-        XPLMGetSystemPath(sys);
-        const std::string dir = std::string(sys) + "Output/XPTablet/";
-        makeDirs(dir);
-        const std::string last = xpt::crashlog::takeLast(dir);
-        if (!last.empty()) {
-            logMsg("a crash was recorded in the last session (also in Output/XPTablet/crash-last.txt):");
-            std::string line;
-            for (size_t i = 0, n = 0; i <= last.size() && n < 400; ++i) {
-                if (i == last.size() || last[i] == '\n') { while (!line.empty() && line.back() == '\r') line.pop_back(); if (!line.empty()) { logMsg("  %s", line.c_str()); ++n; } line.clear(); }
-                else line += last[i];
+        if (!paths.logsDir.empty()) {
+            makeDirs(paths.logsDir);
+            const std::string dir = paths.logsDir + XPLMGetDirectorySeparator();
+            const std::string last = xpt::crashlog::takeLast(dir);
+            if (!last.empty()) {
+                logMsg("a crash was recorded in the last session (also in Output/EFB-XP/logs/crash-last.txt):");
+                std::string line;
+                for (size_t i = 0, n = 0; i <= last.size() && n < 400; ++i) {
+                    if (i == last.size() || last[i] == '\n') { while (!line.empty() && line.back() == '\r') line.pop_back(); if (!line.empty()) { logMsg("  %s", line.c_str()); ++n; } line.clear(); }
+                    else line += last[i];
+                }
             }
+            xpt::crashlog::install(dir);
+        } else {
+            logMsg("X-Plane's system path is unavailable; crash file logging is disabled");
         }
-        xpt::crashlog::install(dir);
         xpt::g_threadFailed = [](const char* name, const char* what) { xpt::crashlog::threadFailed(name, what); };
     }
 
@@ -4436,11 +4414,12 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
         g_aviTabRunning = (av != XPLM_NO_PLUGIN_ID && av != XPLMGetMyID()) || XPLMFindDataRef("avitab/panel_enabled") != nullptr;
     }
     g_ownsAviTab = !g_aviTabRunning;
-    registerDatarefs("xptablet");
-    registerCommands("XPTablet");
+    registerDatarefs(xpt::identity::kDatarefPrefix);
+    registerCommands(xpt::identity::kCommandPrefix);
+    const xpt::identity::CompatibilityPrefixes aliases = xpt::identity::compatibilityPrefixes(g_ownsAviTab);
+    for (const std::string& prefix : aliases.datarefs) registerDatarefs(prefix);
+    for (const std::string& prefix : aliases.commands) registerCommands(prefix);
     if (g_ownsAviTab) {
-        registerDatarefs("avitab");
-        registerCommands("AviTab");
         logMsg(XPT_VERSION ": AviTab is not installed, EFB-XP takes the cockpit tablet%s", g_tookAviTabSig ? " (and answers to AviTab's plugin signature, for aircraft that look for it)" : "");
     } else {
         logMsg(XPT_VERSION ": AviTab is installed and keeps the cockpit tablet. EFB-XP runs in its window only; remove AviTab to replace it.");
@@ -4461,11 +4440,10 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
     loadLogbook();
     loadShapesFile();
 
-    // in the Plugins menu: XPTablet, with the window's show / hide, and XPTablet on this aircraft's own tablet (ticked) or not: an
-    // aircraft with tablet pages of its own can have them back, even when XPTablet covers them and its Settings are out of reach
+    // In the Plugins menu: EFB-XP, with the window's show / hide and the aircraft tablet adapter switch.
     g_menuItem = XPLMAppendMenuItem(XPLMFindPluginsMenu(), "EFB-XP", nullptr, 0);
     g_menu = XPLMCreateMenu("EFB-XP", XPLMFindPluginsMenu(), g_menuItem, Safe<menuHandler, 0>::call, nullptr);
-    if (XPLMCommandRef toggle = XPLMFindCommand("XPTablet/toggle_tablet")) XPLMAppendMenuItemWithCommand(g_menu, "Show / Hide Tablet Window", toggle);
+    if (XPLMCommandRef toggle = XPLMFindCommand("efbxp/toggle_tablet")) XPLMAppendMenuItemWithCommand(g_menu, "Show / Hide Tablet Window", toggle);
     else XPLMAppendMenuItem(g_menu, "Show / Hide Tablet Window", (void*)(intptr_t)0, 0);
     g_menuCockpit = XPLMAppendMenuItem(g_menu, "Show On This Aircraft's Tablet", (void*)(intptr_t)1, 0);
     return 1;
@@ -4478,7 +4456,6 @@ PLUGIN_API int XPluginEnable(void) {
         XPLMGetSystemPath(sys);
         xpt::sam::start(sys);
     }
-    updateCheckStart();   // (once a session, in the background)
     XPLMRegisterKeySniffer(Safe<keySniffer, 1>::call, 1, nullptr);   // (before X-Plane's windows: typed keys go to a text box first)
     XPLMRegisterDrawCallback(Safe<drawPanel, 1>::call, xplm_Phase_Gauges, 0, nullptr);
 #if defined(XPT_LOCAL_CONNECT)
@@ -4500,7 +4477,6 @@ PLUGIN_API int XPluginEnable(void) {
 }
 
 PLUGIN_API void XPluginDisable(void) {
-    updateCheckStop();
     xpt::sam::stop();
 #if defined(XPT_LOCAL_CONNECT)
     if (g_localRunning) { xpt::mirror::stop(); xpt::localserver::stop(); g_localRunning = false; }   // (started again by the flight loop when the setting is on)

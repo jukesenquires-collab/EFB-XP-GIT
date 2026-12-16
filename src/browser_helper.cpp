@@ -1,21 +1,21 @@
-// xptbrowser: XPTablet's web browser, a program of its own started by the plugin (src/browser.cpp). It runs Chromium through
+// xptbrowser: EFB-XP's web browser, a program of its own started by the plugin (src/browser.cpp). It runs Chromium through
 // X-Plane's own copy of the Chromium Embedded Framework (CEF 117.1.4, in X-Plane/Resources/dlls/64/cef/<platform>): nothing of
-// Chromium is shipped with XPTablet, and as a separate process it cannot clash with X-Plane's own use of CEF.
+// Chromium is supplied by X-Plane, and this separate process cannot clash with X-Plane's own use of CEF.
 //
 // The page is drawn off screen ("windowless") at the tablet's pixel density; each picture goes to the plugin through shared
 // memory (src/browser_ipc.h), and the plugin's commands (address, back, mouse, keys, size) come back the same way.
-// Cookies and logins are kept in a profile folder (X-Plane/Output/XPTablet/browser), so sites stay signed in.
+// Cookies and logins are kept in EFB-XP's private profile folder (X-Plane/Output/EFB-XP/browser).
 //
 // Only CEF's C API is used, with libcef loaded at run time, so the program builds from CEF's headers alone
 // (third_party/cef, the exact commit of X-Plane's build). Chromium starts this same program again for its other processes
-// (renderer, GPU, utility): those find libcef through XPTB_CEF_DIR, which the first one sets.
+// (renderer, GPU, utility): those find libcef through EFBXP_CEF_DIR, which the first one sets.
 //
-// macOS: X-Plane's CEF is "Chromium Embedded Framework.framework" (inside X-Plane.app); --xptb-cef-dir is that framework's folder.
+// macOS: X-Plane's CEF is "Chromium Embedded Framework.framework" (inside X-Plane.app); --efbxp-cef-dir is that framework's folder.
 // This program is then an app, xptbrowser.app, with Chromium's other processes as the helper apps Chromium expects inside it
 // (Contents/Frameworks/xptbrowser Helper.app, ... Helper (GPU).app, (Renderer), (Plugin), (Alerts): copies of this same program),
 // and its NSApplication is the kind Chromium needs (browser_helper_mac.mm).
 //
-//   xptbrowser --xptb-cef-dir=<X-Plane's cef folder> --xptb-profile=<folder> --xptb-parent=<plugin's process id>
+//   xptbrowser --efbxp-cef-dir=<X-Plane's cef folder> --efbxp-profile=<folder> --efbxp-parent=<plugin's process id>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -120,7 +120,7 @@ bool loadCef(std::string& err) {
     ok &= sym(cef.utf8_clear, "cef_string_utf8_clear");
     sym(cef.api_hash, "cef_api_hash");
     sym(cef.version_info, "cef_version_info");
-    if (!ok) { err = "libcef lacks a function XPTablet needs"; return false; }
+    if (!ok) { err = "libcef lacks a function EFB-XP needs"; return false; }
     return true;
 }
 
@@ -141,11 +141,11 @@ xptb::Shared* g_shm = nullptr;
 
 bool openShared(std::string& err) {
 #if defined(_WIN32)
-    HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, (std::string("Local\\") + xptb::shmName() + "_" + std::getenv("XPTB_PARENT")).c_str());
+    HANDLE h = OpenFileMappingA(FILE_MAP_ALL_ACCESS, FALSE, (std::string("Local\\") + xptb::shmName() + "_" + std::getenv("EFBXP_PARENT")).c_str());
     if (!h) { err = "no shared memory from the plugin"; return false; }
     g_shm = (xptb::Shared*)MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(xptb::Shared));
 #else
-    const std::string name = std::string("/") + xptb::shmName() + "_" + std::getenv("XPTB_PARENT");
+    const std::string name = std::string("/") + xptb::shmName() + "_" + std::getenv("EFBXP_PARENT");
     const int fd = shm_open(name.c_str(), O_RDWR, 0600);
     if (fd < 0) { err = "no shared memory from the plugin"; return false; }
     void* p = mmap(nullptr, sizeof(xptb::Shared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -845,16 +845,16 @@ void setEnv(const char* k, const std::string& v) {
 
 int main(int argc, char** argv) {
     // where X-Plane's CEF is: from the command line the first time, then passed to Chromium's own processes in the environment
-    std::string dir = argValue(argc, argv, "--xptb-cef-dir");
-    if (dir.empty() && std::getenv("XPTB_CEF_DIR")) dir = std::getenv("XPTB_CEF_DIR");
+    std::string dir = argValue(argc, argv, "--efbxp-cef-dir");
+    if (dir.empty() && std::getenv("EFBXP_CEF_DIR")) dir = std::getenv("EFBXP_CEF_DIR");
 #if defined(__APPLE__)
     if (dir.empty()) dir = argValue(argc, argv, "--framework-dir-path");   // (Chromium gives its helpers the framework's folder too)
 #endif
-    if (dir.empty()) { std::fprintf(stderr, "xptbrowser is started by XPTablet\n"); return 2; }
+    if (dir.empty()) { std::fprintf(stderr, "xptbrowser is started by EFB-XP\n"); return 2; }
     g_cefDir = dir;
-    setEnv("XPTB_CEF_DIR", dir);
-    const std::string parent = argValue(argc, argv, "--xptb-parent");
-    if (!parent.empty()) setEnv("XPTB_PARENT", parent);
+    setEnv("EFBXP_CEF_DIR", dir);
+    const std::string parent = argValue(argc, argv, "--efbxp-parent");
+    if (!parent.empty()) setEnv("EFBXP_PARENT", parent);
 
     std::string err;
     if (!loadCef(err)) {
@@ -887,11 +887,11 @@ int main(int argc, char** argv) {
 #endif
         const char* h = cef.api_hash(0);
         if (!h || (std::strcmp(h, CEF_API_HASH_PLATFORM) != 0 && std::strcmp(h, k1172) != 0)) {
-            fail(std::string("X-Plane's CEF is another version (API ") + (h ? h : "?") + ", XPTablet expects 117.1.4 or 117.2.5)");
+            fail(std::string("X-Plane's CEF is another version (API ") + (h ? h : "?") + ", EFB-XP expects 117.1.4 or 117.2.5)");
             return 5;
         }
     }
-    const std::string profile = argValue(argc, argv, "--xptb-profile");
+    const std::string profile = argValue(argc, argv, "--efbxp-profile");
     char self[4096] = "";
 #if defined(_WIN32)
     GetModuleFileNameA(nullptr, self, sizeof self);
@@ -921,7 +921,7 @@ int main(int argc, char** argv) {
     {   // the app this is (.../xptbrowser.app), its helper apps inside it, and X-Plane's framework (its resources and locales are in it)
         std::string bundle = self;
         const size_t at = bundle.rfind("/Contents/MacOS/");
-        if (at == std::string::npos) { fail("xptbrowser is not inside xptbrowser.app; reinstall XPTablet."); return 8; }
+        if (at == std::string::npos) { fail("xptbrowser is not inside xptbrowser.app; reinstall EFB-XP."); return 8; }
         bundle.resize(at);
         setStr(&st.main_bundle_path, bundle);
         setStr(&st.framework_dir_path, dir);

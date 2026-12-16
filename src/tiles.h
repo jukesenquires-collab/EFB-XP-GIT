@@ -41,7 +41,7 @@ inline void darken(uint8_t* px, size_t pixels) {
     }
 }
 
-void start(const std::string& cacheDir);   // Output/XPTablet/tiles
+void start(const std::string& cacheDir);   // Output/EFB-XP/tiles
 void stop();
 // The tiles the map needs now, most wanted first: the list replaces what was waiting (tiles no longer on screen are not fetched).
 void want(const std::vector<Key>& keys);

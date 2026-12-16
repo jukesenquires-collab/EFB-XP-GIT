@@ -1704,7 +1704,7 @@ int main(int argc, char** argv) {
             SimState st = t;
             st.autoDimLevel = 0.62f;
             st.dataInfo = {{"Airports", "38114 in X-Plane's scenery (custom first)"}, {"Navaids", "Custom Data (your AIRAC, e.g. Navigraph's)"}, {"Airport facts", "OurAirports, kept a month"},
-                           {"Map tiles", "OpenStreetMap / Esri, kept a month in Output/XPTablet/tiles"}};
+                           {"Map tiles", "OpenStreetMap / Esri, kept a month in Output/EFB-XP/tiles"}};
             openApp(APP_SETTINGS);
             tap(st, 80, 154);   // Display
             settings().autoDim = true;
@@ -2266,9 +2266,9 @@ int main(int argc, char** argv) {
         {   // Documents: the folders as they are on disk (as AviTab shows its charts), every file in them, and documents open as tabs
             SimState d = t;
             d.docs.listed = true; d.docs.gen = 1;
-            d.docs.folders = {"E:/X-Plane 12/Output/XPTablet/Documents"};
-            d.docs.files = {{"A320 FCOM.pdf", "/x/A320 FCOM.pdf", kDocsFolderXPTablet, true, 31457280, ""}, {"Normal checklist.pdf", "/x/n.pdf", kDocsFolderXPTablet, true, 204800, "Checklists"},
-                            {"KSBN airport diagram.png", "/x/ksbn.png", kDocsFolderXPTablet, false, 880000, ""}, {"KORD 10-9.jpg", "/x/kord.jpg", kDocsFolderAviTab, false, 1200000, ""},
+            d.docs.folders = {"E:/X-Plane 12/Output/EFB-XP/Documents"};
+            d.docs.files = {{"A320 FCOM.pdf", "/x/A320 FCOM.pdf", kDocsFolderEFBXP, true, 31457280, ""}, {"Normal checklist.pdf", "/x/n.pdf", kDocsFolderEFBXP, true, 204800, "Checklists"},
+                            {"KSBN airport diagram.png", "/x/ksbn.png", kDocsFolderEFBXP, false, 880000, ""}, {"KORD 10-9.jpg", "/x/kord.jpg", kDocsFolderAviTab, false, 1200000, ""},
                             {"ZBAA 10-9.jpg", "/x/zbaa109.jpg", kDocsFolderAviTab, false, 900000, "ZBAA"}, {"ZBAA SID 01.pdf", "/x/zbaasid.pdf", kDocsFolderAviTab, true, 400000, "ZBAA/SID"}};
             for (int i = 0; i < 1200; ++i) {   // a country's whole AIP in one folder (2026-11-28: the list stopped part way)
                 char nm[48]; std::snprintf(nm, sizeof nm, "ZSPD-%04d.pdf", i);
@@ -2349,7 +2349,7 @@ int main(int argc, char** argv) {
             }
             // a PDF opens in the page itself (its own browser tab, in a Documents group of its own), not in the Browser
             d.browser.status = 1;
-            openDocuments(kDocsFolderXPTablet);
+            openDocuments(kDocsFolderEFBXP);
             for (int k = 0; k < 5; ++k) { io.DisplaySize = ImVec2(800, kLogicalH); io.DeltaTime = 1.0f; io.AddMousePosEvent(-1000, -1000); ImGui::NewFrame(); Actions act; build(fonts, d, 800, kLogicalH, act); ImGui::Render(); }
             io.DeltaTime = 1.0f / 30.0f;
             { const Actions a2 = tapGet(150, row0 + 36);   // A320 FCOM
