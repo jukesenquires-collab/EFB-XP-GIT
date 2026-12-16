@@ -1,9 +1,23 @@
 #include "acars.h"
 
 #include <cstdio>
-#include <cstdlib>
+#include <limits>
 
 namespace xpt {
+
+static bool positiveInt(const std::string& value, int& out) {
+    if (value.empty()) return false;
+    int parsed = 0;
+    for (unsigned char c : value) {
+        if (c < '0' || c > '9') return false;
+        const int digit = c - '0';
+        if (parsed > (std::numeric_limits<int>::max() - digit) / 10) return false;
+        parsed = parsed * 10 + digit;
+    }
+    if (parsed == 0) return false;
+    out = parsed;
+    return true;
+}
 
 static std::string enc(const std::string& s) {
     std::string o;
@@ -25,9 +39,11 @@ bool cpdlcParse(const std::string& packet, int& min, int& mrn, std::string& ra, 
     if (packet.compare(0, 7, "/data2/") != 0) return false;
     std::vector<std::string> f; size_t a = 7;
     for (int i = 0; i < 3; ++i) { const size_t s = packet.find('/', a); if (s == std::string::npos) return false; f.push_back(packet.substr(a, s - a)); a = s + 1; }
-    min = std::atoi(f[0].c_str()); mrn = std::atoi(f[1].c_str()); ra = f[2];
-    text.clear();
-    for (size_t i = a; i < packet.size(); ++i) if (packet[i] != '@') text += packet[i];
+    int parsedMin = 0, parsedMrn = 0;
+    if (!positiveInt(f[0], parsedMin) || (!f[1].empty() && !positiveInt(f[1], parsedMrn))) return false;
+    std::string parsedText;
+    for (size_t i = a; i < packet.size(); ++i) if (packet[i] != '@') parsedText += packet[i];
+    min = parsedMin; mrn = parsedMrn; ra = f[2]; text = parsedText;
     return true;
 }
 
