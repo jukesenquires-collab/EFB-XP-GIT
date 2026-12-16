@@ -77,7 +77,7 @@ jobs:
           if (!(Test-Path $installer)) { throw 'EFB-XP-Setup.exe was not produced' }
           $installRoot = Join-Path $env:RUNNER_TEMP 'efbxp-installer-smoke\Resources\plugins'
           $installLog = Join-Path $env:RUNNER_TEMP 'efbxp-installer-smoke.log'
-          & $installer /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$installRoot" "/LOG=$installLog"
+          & $installer /SP- /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$installRoot" "/LOG=$installLog"
           if ($LASTEXITCODE -ne 0) { throw "Installer smoke test failed with exit code $LASTEXITCODE" }
           if (!(Test-Path (Join-Path $installRoot 'EFB-XP\win_x64\EFB-XP.xpl'))) {
             if (Test-Path $installLog) { Get-Content $installLog } else { Write-Output 'Installer log was not created' }
