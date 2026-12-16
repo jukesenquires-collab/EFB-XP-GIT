@@ -40,6 +40,7 @@
 #include "XPLMNavigation.h"
 
 #include "aptdat.h"
+#include "aircraft_compat.h"
 #include "samscan.h"
 #include "crashlog.h"
 #include "guard.h"
@@ -558,23 +559,26 @@ void loadAircraftConfig() {
     g_captureClicks = true;
     const std::string dir = aircraftDir();
     if (dir.empty()) return;
+    bool foundConfig = false;
     // XPTablet.json (same layout) wins, so an aircraft or a user can give XPTablet its own area; then AviTab's file
     for (const char* name : {"XPTablet.json", "AviTab.json", "avitab.json", "Avitab.json"}) {
         std::string text;
         if (!readFile(dir + name, text)) continue;
-        wx::Json j;
-        const wx::Json* p = wx::parseJson(text, j) ? j.get("panel") : nullptr;
-        if (!p) { logMsg("%s%s: no \"panel\" section, ignored", dir.c_str(), name); continue; }
-        auto num = [&](const char* k) { const wx::Json* v = p->get(k); return v ? (int)std::lround(v->asNum(0)) : 0; };
-        auto flag = [&](const char* k) { const wx::Json* v = p->get(k); return v && ((v->type == wx::Json::Bool && v->b) || (v->type == wx::Json::Num && v->num != 0)); };
-        g_panelLeft = num("left"); g_panelBottom = num("bottom"); g_panelWidth = num("width"); g_panelHeight = num("height");
-        if (flag("enabled")) g_panelEnabled = g_panelPowered = 1;
-        g_captureClicks = !flag("disable_capture_window");
-        logMsg("%s: cockpit tablet at %d,%d size %dx%d%s%s", name, g_panelLeft, g_panelBottom, g_panelWidth, g_panelHeight,
+        foundConfig = true;
+        const xpt::aircraft_compat::PanelConfig config = xpt::aircraft_compat::inspectPanelConfig(text);
+        if (!config.usable()) {
+            logMsg("%s%s: %s; ignored", dir.c_str(), name, xpt::aircraft_compat::statusDescription(config.status));
+            continue;
+        }
+        g_panelLeft = config.left; g_panelBottom = config.bottom; g_panelWidth = config.width; g_panelHeight = config.height;
+        if (config.enabled) g_panelEnabled = g_panelPowered = 1;
+        g_captureClicks = config.captureClicks;
+        logMsg("%s: panel geometry recognized at %d,%d size %dx%d%s%s", name, g_panelLeft, g_panelBottom, g_panelWidth, g_panelHeight,
              g_panelEnabled ? ", enabled" : ", waits for the aircraft to enable it", g_captureClicks ? "" : ", clicks come from the aircraft");
         return;
     }
-    logMsg("no AviTab.json in %s: window only for this aircraft", dir.c_str());
+    if (foundConfig) logMsg("no usable cockpit tablet panel configuration in %s: window only for this aircraft", dir.c_str());
+    else logMsg("no readable AviTab.json in %s: window only for this aircraft", dir.c_str());
 }
 
 // Where on the cockpit tablet the mouse points, in layout units. False when it is not on the tablet.

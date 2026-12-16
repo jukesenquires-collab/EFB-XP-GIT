@@ -136,7 +136,7 @@ endif()
 
 # --- The plugin: <build>/package/EFB-XP/<lin_x64|mac_x64|win_x64>/XPTablet.xpl ------------------------------------------
 if(XPT_BUILD_PLUGIN)
-  add_library(XPTablet MODULE src/plugin.cpp src/crashlog.cpp src/clipboard.cpp src/json_mini.cpp src/http.cpp src/metarfetch.cpp src/browser.cpp src/tiles.cpp src/aptdat.cpp src/ourairports.cpp src/navdata.cpp src/vatsim.cpp src/vatsim_parse.cpp src/airspace.cpp src/simbrief.cpp src/media.cpp src/localnet.cpp ${XPT_MEDIA_SRC})
+  add_library(XPTablet MODULE src/plugin.cpp src/aircraft_compat.cpp src/crashlog.cpp src/clipboard.cpp src/json_mini.cpp src/http.cpp src/metarfetch.cpp src/browser.cpp src/tiles.cpp src/aptdat.cpp src/ourairports.cpp src/navdata.cpp src/vatsim.cpp src/vatsim_parse.cpp src/airspace.cpp src/simbrief.cpp src/media.cpp src/localnet.cpp ${XPT_MEDIA_SRC})
   target_include_directories(XPTablet PRIVATE "${XPLANE_SDK}/CHeaders/XPLM" third_party/stb)
   target_compile_definitions(XPTablet PRIVATE XPLM200=1 XPLM210=1 XPLM300=1 XPLM301=1 XPLM303=1 XPLM400=1)   # (400: X-Plane 12's sound, for the notification chime)
   target_link_libraries(XPTablet PRIVATE xpt_ui ${XPT_CURL} Threads::Threads ${CMAKE_DL_LIBS})
@@ -311,7 +311,7 @@ option(XPT_BUILD_EMULATOR_HEADLESS "Build the screen-less emulator (Linux, EGL)"
 if((XPT_BUILD_EMULATOR OR XPT_BUILD_EMULATOR_HEADLESS) AND XPLANE_SDK AND EXISTS "${CMAKE_SOURCE_DIR}/emulator/xplm_emu.cpp")   # (the emulator is not on GitHub)
   # the plugin's own sources, built into the emulator, with the XPLM functions coming from the emulator instead of X-Plane
   add_library(xpt_emu_core STATIC
-    src/plugin.cpp src/json_mini.cpp src/http.cpp src/metarfetch.cpp src/browser.cpp src/tiles.cpp src/aptdat.cpp src/ourairports.cpp
+    src/plugin.cpp src/aircraft_compat.cpp src/json_mini.cpp src/http.cpp src/metarfetch.cpp src/browser.cpp src/tiles.cpp src/aptdat.cpp src/ourairports.cpp
     src/navdata.cpp src/vatsim.cpp src/vatsim_parse.cpp src/airspace.cpp src/simbrief.cpp src/media.cpp ${XPT_MEDIA_SRC}
     emulator/xplm_emu.cpp emulator/emu_sim.cpp emulator/emu_panel.cpp emulator/emu_script.cpp emulator/emu_paths.cpp emulator/emu_png.cpp)
   target_include_directories(xpt_emu_core PUBLIC "${XPLANE_SDK}/CHeaders/XPLM" src emulator third_party/stb)
@@ -386,6 +386,9 @@ if(XPT_BUILD_TESTS)
   add_executable(navdata_test tests/navdata_test.cpp src/navdata.cpp)
   target_link_libraries(navdata_test PRIVATE xpt_ui Threads::Threads)
   add_test(NAME navigation_data_cycle COMMAND navdata_test)
+  add_executable(aircraft_compat_test tests/aircraft_compat_test.cpp src/aircraft_compat.cpp src/json_mini.cpp)
+  target_include_directories(aircraft_compat_test PRIVATE src)
+  add_test(NAME aircraft_tablet_compatibility_discovery COMMAND aircraft_compat_test)
   if(XPT_LOCAL_CONNECT)   # the server over real TLS on this machine: the page, pairing, the token, the refusals
     add_executable(localserver_test tests/localserver_test.cpp)
     target_link_libraries(localserver_test PRIVATE xpt_local)

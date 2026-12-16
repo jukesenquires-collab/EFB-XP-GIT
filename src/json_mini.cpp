@@ -125,7 +125,7 @@ bool parseJson(const std::string& text, Json& out) {
     out = Json();
     if (!parseValue(p, out)) return false;
     skipWs(p);
-    return true;
+    return p.s == p.e;
 }
 
 } // namespace wx
