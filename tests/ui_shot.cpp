@@ -1690,8 +1690,10 @@ int main(int argc, char** argv) {
                 if (std::string(c.name) == "a whole plan") {
                     if (p.origin != "KORD" || p.dest != "KDTW" || p.alternate != "KCLE" || p.legs.size() != 6 || p.weather.size() != 5 || p.notams.size() != 3 || p.sid != "PMPKN5" || p.star != "KKISS4" || p.pdfUrl.find("KORDKDTW_PDF") == std::string::npos)
                         { std::printf("FAIL: a whole SimBrief plan read wrongly (%s-%s alt %s, %zu legs, %zu weather, %zu NOTAMs, SID %s, STAR %s)\n", p.origin.c_str(), p.dest.c_str(), p.alternate.c_str(), p.legs.size(), p.weather.size(), p.notams.size(), p.sid.c_str(), p.star.c_str()); ++failures; }
+                    if (p.ete != "52 min") { std::printf("FAIL: SimBrief's estimated enroute time (%s)\n", p.ete.c_str()); ++failures; }
                     shot(u, APP_ROUTES, "flightplan_simbrief_json");
                 }
+                if (std::string(c.name) == "the wrong types everywhere" && !p.ete.empty()) { std::printf("FAIL: a malformed SimBrief time was treated as an ETA (%s)\n", p.ete.c_str()); ++failures; }
                 if (std::string(c.name) == "SimBrief's error (an unknown pilot ID)" && p.status.find("Unknown UserID") == std::string::npos) { std::printf("FAIL: SimBrief's error is not passed on (%s)\n", p.status.c_str()); ++failures; }
             }
         }
