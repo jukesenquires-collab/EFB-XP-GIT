@@ -141,10 +141,11 @@ int main() {
       CHECK(r.compare(0, 15, "HTTP/1.1 200 OK") == 0 && r.find("Content-Type: text/html") != std::string::npos && r.find("Content-Security-Policy:") != std::string::npos, "the page is served, with its policy");
       const std::size_t b = r.find("\r\n\r\n");
       CHECK(b != std::string::npos && r.substr(b + 4) == page, "the page arrives whole");
-      CHECK(page.find("<canvas") == std::string::npos && page.find("createImageBitmap") == std::string::npos &&
+      CHECK(page.find("if (tabletMode) showTablet();\n      else { subscribe();") != std::string::npos &&
+            page.find("else if (tabletMode && bytes[0] === 70) drawTabletFrame(bytes);") != std::string::npos &&
             page.find("dispatch.fetch") != std::string::npos && page.find("grid-template-columns") != std::string::npos &&
             page.find("message.code === 'rate_limited'") != std::string::npos,
-            "the responsive semantic client does not depend on screenshots and displays rate-limit errors");
+            "semantic and picture clients remain separate and the page displays rate-limit errors");
       const std::size_t e = r.find("ETag: ");
       const std::string tag = e == std::string::npos ? "" : r.substr(e + 6, r.find("\r\n", e) - e - 6);
       Client c2; c2.connect();

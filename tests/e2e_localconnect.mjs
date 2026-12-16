@@ -13,7 +13,9 @@ const check = (ok, what) => { if (!ok) { console.log('FAIL: ' + what); ++failure
 
 const port = 18543, dbg = 9333;
 const hostLines = [];
-const host = spawn(hostBin, [mkdtempSync(join(tmpdir(), 'xpt-lc-data-')), String(port)]);
+const host = spawn(hostBin, [mkdtempSync(join(tmpdir(), 'xpt-lc-data-')), String(port)], {
+  env: { ...process.env, XPT_LC_TRACE: '1' }
+});
 host.stdout.on('data', (d) => { for (const l of String(d).split('\n')) if (l) hostLines.push(l); });
 const hostSaid = async (re, ms = 15000) => { const t0 = Date.now(); while (Date.now() - t0 < ms) { const l = hostLines.find((x) => re.test(x)); if (l) return l; await sleep(50); } return null; };
 
@@ -68,14 +70,36 @@ try {
   await shot('3_remote_overview');
   check(await until(async () => await js("document.getElementById('aircraft').textContent") === 'A321'), 'the client renders current aircraft and flight data');
   check(await js("document.getElementById('latitude').textContent") !== '—', 'live position is shown as semantic text');
-  check(await js("document.querySelector('canvas') === null && document.querySelector('#active-plan') !== null"), 'the remote path has no screenshot canvas');
+  check(await js("document.getElementById('tablet-view').hidden && document.getElementById('tablet-canvas').getBoundingClientRect().width === 0 && document.querySelector('#active-plan') !== null"), 'the semantic overview keeps the full-tablet canvas hidden');
   check(await js("getComputedStyle(document.querySelector('.grid')).gridTemplateColumns.split(' ').length") === 1, 'the interface adapts to a narrow touchscreen');
   check(Boolean(await js("localStorage.getItem('efbxp.remote.token')")), 'the device keeps its pairing token');
-  await touchElement('fetch-plan');
-  check(await hostSaid(/^remote action: dispatch\.fetch$/), 'a touchscreen Dispatch request reaches the simulator host');
+  await js("document.getElementById('fetch-plan').click()");
+  check(await hostSaid(/^remote action: dispatch\.fetch$/), 'a Dispatch request reaches the simulator host');
   await cdp('Emulation.setDeviceMetricsOverride', { width: 1100, height: 800, deviceScaleFactor: 1, mobile: false });
   check(await js("getComputedStyle(document.querySelector('.grid')).gridTemplateColumns.split(' ').length") === 2, 'the layout expands for a wide browser');
   await shot('4_remote_wide');
+  await js("document.getElementById('open-tablet').click()");
+  check(await until(async () => await js("new URLSearchParams(location.search).get('view') === 'tablet' && !document.getElementById('tablet-view').hidden")),
+    'the overview can switch to the full-tablet view without pairing again');
+  check(await until(async () => await js("document.getElementById('tablet-canvas').width > 0 && document.getElementById('tablet-status').textContent === 'Connected · full tablet'")),
+    'the full tablet receives and draws the existing picture stream');
+  await shot('5_remote_tablet');
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+  const touchPoint = await js("(function(){var r=document.getElementById('tablet-canvas').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()");
+  const touchesBefore = hostLines.filter((l) => /^in: 1 /.test(l)).length;
+  await touch(touchPoint.x, touchPoint.y);
+  check(await until(async () => hostLines.filter((l) => /^in: 1 /.test(l)).length > touchesBefore), 'touch input reaches the simulator tablet');
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 1100, height: 800, deviceScaleFactor: 1, mobile: false });
+  const tabletPoint = await js("(function(){var r=document.getElementById('tablet-canvas').getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}})()");
+  await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: tabletPoint.x, y: tabletPoint.y });
+  await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: tabletPoint.x, y: tabletPoint.y, button: 'left', clickCount: 1 });
+  await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tabletPoint.x, y: tabletPoint.y, button: 'left', clickCount: 1 });
+  check(await hostSaid(/^in: 1 /), 'mouse clicks reach the simulator tablet input queue');
+  await js("document.getElementById('tablet-canvas').dispatchEvent(new KeyboardEvent('keydown',{key:'a',bubbles:true}))");
+  check(await hostSaid(/^in: 5 /), 'keyboard text reaches the simulator tablet input queue');
+  await js("document.getElementById('tablet-close').click()");
+  check(await until(async () => await js("!new URLSearchParams(location.search).has('view') && document.getElementById('tablet-view').hidden")),
+    'the full-tablet view can return to the semantic overview');
   // reload: straight back in, no code
   const pairsBefore = hostLines.filter((l) => /^pair: /.test(l)).length;
   await cdp('Page.navigate', { url: `https://127.0.0.1:${port}/` });

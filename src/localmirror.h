@@ -10,7 +10,7 @@
 namespace xpt {
 namespace mirror {
 
-constexpr int kPageVersion = 5;   // Local Connect page protocol version (see src/localpage.h)
+constexpr int kPageVersion = 6;   // Local Connect page protocol version (see src/localpage.h)
 
 void start();
 void stop();
