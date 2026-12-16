@@ -5,6 +5,10 @@ target for EFB-XP. It supplements the existing product and its working features;
 it does not replace them. The work is phased, and this document is a
 specification, not evidence that any feature is complete.
 
+Windows 11 with X-Plane 12 is the sole simulator/plugin/installer target.
+Remote browser clients such as iPad and Android remain in scope; macOS and Linux
+plugin builds and installers are not required.
+
 ## Product and architecture
 
 Build an independent, professional EFB platform for X-Plane 12, with an
@@ -216,8 +220,9 @@ features that have actually been implemented and tested.
 6. Add verified integrations, aircraft-specific performance/loading, ground
    services, and multiplayer support where technically available.
 7. Build the Windows installer, update/uninstall behavior, and documentation.
-8. Test Windows 11/X-Plane 12 first, then other supported platforms and actual
-   aircraft, remote devices, multi-monitor setups, and performance.
+8. Test on Windows 11/X-Plane 12 with actual aircraft, remote browser devices,
+   multi-monitor setups, and performance. macOS/Linux plugin validation is out
+   of scope.
 
 ## Acceptance and reporting
 
