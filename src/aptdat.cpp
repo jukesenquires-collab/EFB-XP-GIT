@@ -337,22 +337,20 @@ std::vector<AptPoint> search(const std::string& text, size_t max) {
 
 std::vector<AptPoint> nearest(double lat, double lon, size_t max) {
     std::vector<AptPoint> out;
-    if (g_indexing) return out;
+    if (g_indexing || max == 0) return out;
     std::vector<std::pair<double, int>> near;
-    for (int ring = 0; ring <= 6 && near.size() < max; ++ring) {
-        near.clear();
-        for (int a = -ring - 1; a <= ring + 1; ++a)
-            for (int b = -ring - 1; b <= ring + 1; ++b) {
-                double lo = lon + b;
-                if (lo >= 180) lo -= 360;
-                if (lo < -180) lo += 360;
-                const auto it = g_grid.find(cellOf(lat + a, lo));
-                if (it == g_grid.end()) continue;
-                for (int i : it->second) near.push_back({distNm(lat, lon, g_entries[i].lat, g_entries[i].lon), i});
-            }
+    near.reserve(g_entries.size());
+    for (int i = 0; i < (int)g_entries.size(); ++i) {
+        const Entry& e = g_entries[i];
+        if (e.placed) near.push_back({distNm(lat, lon, e.lat, e.lon), i});
     }
-    std::sort(near.begin(), near.end());
-    for (const auto& pr : near) { if (out.size() >= max) break; const Entry& e = g_entries[pr.second]; out.push_back({e.icao, e.lat, e.lon, e.kind, e.name, e.rwyFt}); }
+    if (near.size() > max) {
+        std::partial_sort(near.begin(), near.begin() + max, near.end());
+        near.resize(max);
+    } else {
+        std::sort(near.begin(), near.end());
+    }
+    for (const auto& pr : near) { const Entry& e = g_entries[pr.second]; out.push_back({e.icao, e.lat, e.lon, e.kind, e.name, e.rwyFt}); }
     return out;
 }
 
