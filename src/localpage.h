@@ -286,6 +286,8 @@ R"XPT(<script>
     });
   }
   function safeText(id, value, fallback) { $(id).textContent = value === null || value === undefined || value === '' ? (fallback || '—') : String(value); }
+)XPT",
+R"XPT(
   function number(value, suffix, digits) {
     if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
     return new Intl.NumberFormat(undefined, { maximumFractionDigits: digits === undefined ? 0 : digits }).format(value) + (suffix || '');
@@ -372,6 +374,8 @@ R"XPT(<script>
     $('fetch-plan').textContent = dispatch.busy ? 'Fetching latest OFP…' : 'Fetch latest OFP';
     if (!preview) $('action-status').textContent = '';
   }
+)XPT",
+R"XPT(
   function handleJson(text) {
     var message;
     try { message = JSON.parse(text); } catch (e) { $('action-status').textContent = 'Received an unreadable state update.'; return; }
