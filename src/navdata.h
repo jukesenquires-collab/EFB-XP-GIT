@@ -11,8 +11,15 @@
 namespace xpt {
 namespace navdata {
 
+enum class SourceKind { CustomData, XPlaneDefault };
+struct SourceInfo {
+    SourceKind kind;
+    std::string navPath;
+};
+
 void start(const std::string& xplaneRoot);
 void stop();
+SourceInfo activeSource(const std::string& xplaneRoot);
 // The data cycle from an earth_nav.dat header, or empty when it is unavailable.
 std::string airacCycle(const std::string& navDataPath);
 void setView(double lat, double lon, double navNm, double fixNm);

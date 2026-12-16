@@ -44,6 +44,10 @@ double distNm(double la1, double lo1, double la2, double lo2) {
     return std::sqrt(x * x + y * y) * 60.0;
 }
 bool exists(const std::string& p) { FILE* f = std::fopen(p.c_str(), "rb"); if (f) std::fclose(f); return f != nullptr; }
+std::string dataPath(const std::string& root, const char* name) {
+    const std::string custom = root + "Custom Data/" + name;
+    return exists(custom) ? custom : root + "Resources/default data/" + name;
+}
 std::string readAiracCycle(const std::string& path) {
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return {};
@@ -63,8 +67,7 @@ std::string readAiracCycle(const std::string& path) {
     return cycle;
 }
 std::string pick(const char* name) {
-    const std::string custom = g_root + "Custom Data/" + name;
-    return exists(custom) ? custom : g_root + "Resources/default data/" + name;
+    return dataPath(g_root, name);
 }
 template <class F> void eachLine(const std::string& path, F fn) {
     FILE* f = std::fopen(path.c_str(), "rb");
@@ -217,6 +220,11 @@ void run() {
 } // namespace
 
 std::string airacCycle(const std::string& path) { return readAiracCycle(path); }
+
+SourceInfo activeSource(const std::string& xplaneRoot) {
+    const bool custom = exists(xplaneRoot + "Custom Data/earth_nav.dat");
+    return {custom ? SourceKind::CustomData : SourceKind::XPlaneDefault, dataPath(xplaneRoot, "earth_nav.dat")};
+}
 
 void start(const std::string& xplaneRoot) {
     if (g_thread.joinable()) return;
