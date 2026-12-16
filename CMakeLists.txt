@@ -107,7 +107,7 @@ else()
   set(XPT_MEDIA_SRC src/media_linux.cpp)
 endif()
 
-# --- Local Connect: the tablet mirrored on a phone. Its server (src/localserver.cpp: HTTPS and WebSocket) is on Mbed TLS (Apache-2.0), built
+# --- Local Connect: the responsive remote EFB client. Its server (src/localserver.cpp: HTTPS and WebSocket) is on Mbed TLS (Apache-2.0), built
 # in as static libraries. One TLS library for the three platforms (the plugin's HTTPS client side differs on each).
 option(XPT_LOCAL_CONNECT "Build Local Connect's server (fetches Mbed TLS)" ON)
 if(XPT_LOCAL_CONNECT)

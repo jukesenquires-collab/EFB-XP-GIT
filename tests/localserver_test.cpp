@@ -17,6 +17,8 @@
 
 #include "localserver.h"
 #include "localmirror.h"
+#include "localpage.h"
+#include "localicons.h"
 
 using namespace xpt;
 namespace fs = std::filesystem;
@@ -90,7 +92,7 @@ struct Client {
                     std::string m = buf.substr(pos, (std::size_t)len);
                     buf.erase(0, pos + (std::size_t)len);
                     if (op == 8) return "";
-                    if (op == 2) return m;
+                    if (op == 1 || op == 2) return m;
                     continue;
                 }
             }
@@ -115,8 +117,10 @@ int main() {
     mbedtls_ctr_drbg_seed(&g_drbg, mbedtls_entropy_func, &g_entropy, nullptr, 0);
     const fs::path dir = fs::temp_directory_path() / ("xpt_lc_test_" + std::to_string((long long)std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
-    std::string page = "<!doctype html><title>XPTablet</title>";
-    for (int i = 0; i < 20000; ++i) page += (char)('a' + i % 26);
+    std::string page;
+    for (const char* piece : kLocalPage) page += piece;
+    for (auto [mark, png] : { std::pair{std::string("%XPT_ICON%"), kLocalIconPng}, std::pair{std::string("%XPT_LOGO%"), kLocalLogoPng} })
+        for (std::size_t at; (at = page.find(mark)) != std::string::npos;) page.replace(at, mark.size(), png);
     localserver::Config cfg;
     cfg.bindIp = "127.0.0.1"; cfg.port = 18443; cfg.dataDir = (dir / "data").string(); cfg.page = page; cfg.wireVersion = 1; cfg.allowLoopback = true;
     localserver::start(cfg);
@@ -137,6 +141,10 @@ int main() {
       CHECK(r.compare(0, 15, "HTTP/1.1 200 OK") == 0 && r.find("Content-Type: text/html") != std::string::npos && r.find("Content-Security-Policy:") != std::string::npos, "the page is served, with its policy");
       const std::size_t b = r.find("\r\n\r\n");
       CHECK(b != std::string::npos && r.substr(b + 4) == page, "the page arrives whole");
+      CHECK(page.find("<canvas") == std::string::npos && page.find("createImageBitmap") == std::string::npos &&
+            page.find("dispatch.fetch") != std::string::npos && page.find("grid-template-columns") != std::string::npos &&
+            page.find("message.code === 'rate_limited'") != std::string::npos,
+            "the responsive semantic client does not depend on screenshots and displays rate-limit errors");
       const std::size_t e = r.find("ETag: ");
       const std::string tag = e == std::string::npos ? "" : r.substr(e + 6, r.find("\r\n", e) - e - 6);
       Client c2; c2.connect();
@@ -232,6 +240,49 @@ int main() {
             CHECK(waited < 1.0, "mirror: the sharp piece follows within a second");
             mirror::stop();
         }
+        CHECK(localserver::publishSemanticState(R"({"type":"state","protocolVersion":1,"simulator":{"available":true},"dispatch":{"configured":true,"busy":false,"status":"Ready","plan":null,"preview":null}})"),
+              "a bounded semantic state snapshot is accepted");
+        CHECK(!localserver::publishSemanticState(std::string(128 * 1024 + 1, 'x')),
+              "oversized semantic state is rejected");
+        c.wsSend(std::string("S") + (char)0);
+        std::string semanticMessage = c.wsRecv();
+        CHECK(semanticMessage.find(R"("code":"protocol_version")") != std::string::npos,
+              "unsupported semantic protocol versions are rejected");
+        c.wsSend(std::string("S") + (char)localserver::kSemanticProtocolVersion);
+        semanticMessage = c.wsRecv();
+        CHECK(semanticMessage.find(R"("protocolVersion":1)") != std::string::npos && semanticMessage.find(R"("simulator")") != std::string::npos,
+              "a semantic subscriber receives the current state without a picture");
+        CHECK(waitFor([](const localserver::Status&) { return localserver::semanticClients() == 1; }).state == 2 &&
+              localserver::pictureClients() == 0 && !localserver::wantKey(),
+              "semantic clients do not request screenshot frames");
+        CHECK(localserver::publishSemanticState(R"({"type":"state","protocolVersion":1,"simulator":{"available":true,"altitudeFt":12000},"dispatch":{"configured":true,"busy":false,"status":"Ready","plan":null,"preview":null}})"),
+              "a changed live snapshot is accepted");
+        semanticMessage = c.wsRecv();
+        CHECK(semanticMessage.find(R"("altitudeFt":12000)") != std::string::npos, "changed simulator state is pushed to the browser");
+        std::string action = "A"; var(action, localserver::kSemanticProtocolVersion); str(action, "dispatch.accept");
+        std::string rapidAction = "A"; var(rapidAction, localserver::kSemanticProtocolVersion); str(rapidAction, "dispatch.dismiss");
+        c.wsSend(action);
+        c.wsSend(rapidAction);
+        semanticMessage = c.wsRecv();
+        std::string requested;
+        CHECK(semanticMessage.find(R"("status":"queued")") != std::string::npos,
+              "the first allowlisted semantic action is queued");
+        CHECK(localserver::pollAction(requested) && requested == "dispatch.accept",
+              "the queued action reaches the simulator thread");
+        semanticMessage = c.wsRecv();
+        CHECK(semanticMessage.find(R"("code":"rate_limited")") != std::string::npos &&
+              semanticMessage.find("Please wait before sending another action.") != std::string::npos,
+              "a rapid follow-up action receives a clear rate-limit error");
+        CHECK(!localserver::pollAction(requested), "a rate-limited action is not queued");
+        action = "A"; var(action, localserver::kSemanticProtocolVersion); str(action, "settings.reset");
+        c.wsSend(action);
+        semanticMessage = c.wsRecv();
+        CHECK(semanticMessage.find(R"("code":"unsupported_action")") != std::string::npos &&
+              !localserver::pollAction(requested),
+              "semantic actions outside the allowlist are rejected");
+        localserver::publishFrame("not-a-semantic-frame", true);
+        CHECK(!localserver::wantKey() && localserver::pictureClients() == 0,
+              "semantic updates remain independent of screenshot publication");
         localserver::forget("Test Phone");
         std::string m; do { m = c.wsRecv(); } while (!m.empty());
         CHECK(waitFor([](const localserver::Status& s) { return s.devices.empty(); }).devices.empty(), "Forget removes the device and ends its connection");

@@ -1,6 +1,4 @@
-// A stand-in for the plugin, for Local Connect's end-to-end test: the real tablet (its own code, a sample flight), the real server
-// and the real mirror, on this machine's own address. Where the plugin takes the tablet's picture with OpenGL, this draws it with
-// the tests' renderer. It prints the pairing code (as the sim would show it) and which page the tablet is on.
+// A stand-in for the plugin, for Local Connect's end-to-end test: the real server and semantic client on this machine's own address.
 //   local_host <data-dir> [port]
 #include <atomic>
 #include <chrono>
@@ -56,6 +54,7 @@ int main(int argc, char** argv) {
     std::string lastCode;
     bool toldOn = false;
     int devices = -1, app = -1, inputs = 0;
+    double stateAt = -1;
     std::vector<Batch> batches;
     std::atomic<bool> drawing{false};
     std::thread painter;
@@ -68,6 +67,16 @@ int main(int argc, char** argv) {
         if (st.state == 2 && !toldOn) { toldOn = true; std::printf("address: %s\n", st.address.c_str()); }
         if (st.pairCode != lastCode) { lastCode = st.pairCode; if (!lastCode.empty()) std::printf("pair: %s %s\n", lastCode.c_str(), st.pairName.c_str()); }
         if (localserver::clients() != devices) { devices = localserver::clients(); std::printf("devices: %d\n", devices); }
+        if (st.state == 2 && now - stateAt >= 0.5) {
+            stateAt = now;
+            const std::string snapshot =
+                R"({"type":"state","protocolVersion":1,"simulator":{"available":true,"aircraft":"A321","onGround":true,"latitude":)" +
+                std::to_string(s.map.lat) + R"(,"longitude":)" + std::to_string(s.map.lon) +
+                R"(,"altitudeFt":799,"aglFt":40,"groundSpeedKt":0,"headingTrue":270,"verticalSpeedFpm":0},"dispatch":{"configured":true,"busy":false,"status":"Test host fixture - no SimBrief data","previewOpen":false,"plan":null,"preview":null}})";
+            localserver::publishSemanticState(snapshot);
+        }
+        std::string remoteAction;
+        while (localserver::pollAction(remoteAction)) std::printf("remote action: %s\n", remoteAction.c_str());
         // a device's touches and keys, to the tablet (as the plugin feeds them)
         mirror::Input in;
         while (mirror::nextInput(in)) {

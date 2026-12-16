@@ -1,4 +1,4 @@
-// Local Connect's mirror: paired devices show the picture of the tablet in the sim, and their touches work it.
+// The legacy Local Connect picture/input stream. The responsive semantic client does not use this path.
 //
 // The plugin hands over the tablet's picture a few times a second while a device is connected (submit). A worker thread finds what
 // changed since the last one, compresses that part (JPEG) and gives it to the server (src/localserver.h) for every device; a device
@@ -10,7 +10,7 @@
 namespace xpt {
 namespace mirror {
 
-constexpr int kPageVersion = 4;   // the page's and these messages' version (see src/localpage.h)
+constexpr int kPageVersion = 5;   // Local Connect page protocol version (see src/localpage.h)
 
 void start();
 void stop();

@@ -47,8 +47,10 @@ checklists and AviTab charts remain external read-only sources. X-Plane scenery/
 services/plugins remain outside EFB-XP storage and ownership. Runtime
 diagnostics are written to `Output/EFB-XP/logs/efbxp.log` and mirrored to X-Plane's `Log.txt`; crash records are kept in the same
 EFB-XP logs folder.
-Local Connect stores pairing credentials and paired-device state only below `Output/EFB-XP/localconnect`; its browser page uses
-the independent `efbxp.lc.token` and `efbxp.lc.theme` local-storage keys.
+Local Connect stores pairing credentials and paired-device state only below `Output/EFB-XP/localconnect`; its responsive remote
+client keeps the paired-device token in the browser's `efbxp.remote.token` local-storage key and receives semantic state over its
+authenticated WebSocket.
 
-## Tests that pass here
-ui_shot (every screen drawn, incl. the new ones) and localserver_test (real TLS, incl. the new picture-pieces test).
+## Tests
+`ui_shot` draws every cockpit screen; `localserver_test` covers TLS, pairing, the legacy picture stream, and the semantic protocol.
+`tests/e2e_localconnect.mjs` exercises browser pairing, responsive state rendering, and a Dispatch request.
