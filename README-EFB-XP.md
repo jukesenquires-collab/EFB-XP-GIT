@@ -21,7 +21,9 @@ NOT tested inside X-Plane. Test it and report what you see.
     * Take-off / Landing Perf show SimBrief's own runway analysis (V1/VR/V2, flaps, thrust/flex, Vref, distance dry/wet).
       They need the plan generated in SimBrief with "Runway Analysis" ticked, for an aircraft type SimBrief supports.
       The field names come from SimBrief's published format; I could not test against a real plan. The MCDU's PERF page is the reference.
-    * Weight & Balance shows the plan's load sheet against max ZFW / TOW / LDW. No CG (SimBrief has none).
+    * Weight & Balance shows the SimBrief plan's load sheet against its max ZFW / TOW / LDW and flags unavailable CG data. No seat map,
+      loading stations, CG estimate or live-load controls: ToLiss variant-specific station arms and envelopes have not been verified.
+      See [Weight & Balance data notes](docs/weight-balance-data.md); the aircraft MCDU remains the reference.
 - App Store web apps: Aviation Weather, ATC Bookings (VATSIM), Flight Plan DB, Windy.
   Already in the store: Navigraph, VATSIM Radar/Hub, SimBrief, ForeFlight, SkyVector, Hoppie ACARS, D-ATIS, Discord, Flightradar24...
 - Lighter iPad link (see EFB-XP-changes.patch): TCP_NODELAY, 2 ms server wake, tap steps not capped, light pictures while moving then sharp,

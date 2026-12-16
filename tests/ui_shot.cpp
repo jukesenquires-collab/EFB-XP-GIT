@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "imgui.h"
 #include "imgui_internal.h"   // (the error log: ImGui's own record of unbalanced calls, which it shows on screen in the sim)
 #include "tabletui.h"
+#include "weight_balance.h"
 #include "taxiroute.h"
 #include <map>
 #include <tuple>
@@ -117,6 +119,32 @@ int main(int argc, char** argv) {
     s.batteryPct = 86; s.charging = true;
 
     int failures = 0;
+    {
+        const WeightLimitAssessment within = assessWeightLimit(940, 1000);
+        const WeightLimitAssessment approaching = assessWeightLimit(950, 1000);
+        const WeightLimitAssessment atLimit = assessWeightLimit(1000, 1000);
+        const WeightLimitAssessment over = assessWeightLimit(1100, 1000);
+        const WeightLimitAssessment missing = assessWeightLimit(0, 1000);
+        const WeightLimitAssessment invalidLimit = assessWeightLimit(1000, -1);
+        if (within.state != WeightLimitState::within || std::fabs(within.fill - 0.94) > 1e-9 || within.margin != 60)
+            { std::printf("FAIL: weight limit below warning threshold\n"); ++failures; }
+        if (approaching.state != WeightLimitState::approaching || std::fabs(approaching.fill - 0.95) > 1e-9)
+            { std::printf("FAIL: weight limit warning boundary\n"); ++failures; }
+        if (atLimit.state != WeightLimitState::atOrOver || atLimit.fill != 1 || atLimit.margin != 0)
+            { std::printf("FAIL: weight limit equality boundary\n"); ++failures; }
+        if (over.state != WeightLimitState::atOrOver || over.fill != 1 || over.margin != -100)
+            { std::printf("FAIL: weight limit overage is bounded\n"); ++failures; }
+        if (missing.state != WeightLimitState::unavailable || missing.fill != 0)
+            { std::printf("FAIL: missing weight or limit is unavailable\n"); ++failures; }
+        if (invalidLimit.state != WeightLimitState::unavailable
+            || assessWeightLimit(std::numeric_limits<double>::infinity(), 1000).state != WeightLimitState::unavailable
+            || assessWeightLimit(1000, std::numeric_limits<double>::quiet_NaN()).state != WeightLimitState::unavailable)
+            { std::printf("FAIL: invalid or non-finite weight data is unavailable\n"); ++failures; }
+        if (weightBalancePageState(false, true) != WeightBalancePageState::unsupportedAircraft
+            || weightBalancePageState(true, false) != WeightBalancePageState::noFlightPlan
+            || weightBalancePageState(true, true) != WeightBalancePageState::loadSheet)
+            { std::printf("FAIL: Weight & Balance availability by aircraft and plan\n"); ++failures; }
+    }
     {   // typing, a letter at a time: the lines already written never change (only the last line's last word may move down a line)
         const std::string text = "CLEARED TO KORD VIA THE O'HARE FOUR DEPARTURE THEN AS FILED, MAINTAIN 5000 EXPECT FL350 10 MIN AFTER DEP, 124.35, SQUAWK 4521.  RWY 27L / 9R  ...";
         for (float wrapW : {180.0f, 333.0f, 520.0f}) {
@@ -830,7 +858,7 @@ int main(int argc, char** argv) {
                 p.haveTakeoffPerf = true; p.toRunway = "03R"; p.toFlaps = "2"; p.toThrust = "FLEX"; p.toFlex = "58"; p.toV1 = "139"; p.toVr = "141"; p.toV2 = "145"; p.toMaxTemp = "63"; p.toWeight = "69100";
                 p.haveLandingPerf = true; p.ldgRunway = "11"; p.ldgFlaps = "FULL"; p.ldgBrake = "MAX MAN"; p.ldgVrefDry = "133"; p.ldgDistDry = "4710"; p.ldgVrefWet = "133"; p.ldgDistWet = "5890"; p.ldgWeight = "62700";
                 shot(pw, APP_TAKEOFF, "takeoffperf"); shot(pw, APP_LANDING, "landingperf"); shot(pw, APP_WB, "weightbalance");
-                SimState nt = pw; nt.ground.toliss = false; shot(nt, APP_TAKEOFF, "takeoffperf_not_toliss");
+                SimState nt = pw; nt.ground.toliss = false; shot(nt, APP_TAKEOFF, "takeoffperf_not_toliss"); shot(nt, APP_WB, "weightbalance_not_toliss");
                 SimState np = pw; np.plan.haveTakeoffPerf = false; shot(np, APP_TAKEOFF, "takeoffperf_no_analysis");
             }
             settings() = keep2; layoutHome();
