@@ -5,6 +5,17 @@ namespace vatsim {
 namespace {
 std::string str(const wx::Json* o, const char* k) { const wx::Json* v = o ? o->get(k) : nullptr; return v ? v->asString() : std::string(); }
 double num(const wx::Json* o, const char* k) { const wx::Json* v = o ? o->get(k) : nullptr; return v ? v->asNum(0) : 0.0; }
+
+bool validList(const wx::Json* list, const char* callsignKey) {
+    if (!list || list->type != wx::Json::Arr) return false;
+    for (const wx::Json& item : list->arr) {
+        if (item.type != wx::Json::Obj) return false;
+        const wx::Json* callsign = item.get(callsignKey);
+        if (!callsign || callsign->type != wx::Json::Str || callsign->str.empty())
+            return false;
+    }
+    return true;
+}
 } // namespace
 
 void readPilots(const wx::Json& feed, std::unordered_map<std::string, VatsimPilot>& out) {
@@ -68,7 +79,25 @@ void readControllers(const wx::Json& feed, std::vector<VatsimController>& out) {
 bool readPilots(const std::string& body, std::unordered_map<std::string, VatsimPilot>& out) {
     wx::Json j;
     if (!wx::parseJson(body, j)) return false;
+    if (j.type != wx::Json::Obj || !validList(j.get("pilots"), "callsign")) return false;
     readPilots(j, out);
+    return true;
+}
+
+bool readFeed(const wx::Json& feed, std::unordered_map<std::string, VatsimPilot>& pilots,
+              std::vector<VatsimController>& controllers) {
+    if (feed.type != wx::Json::Obj ||
+        !validList(feed.get("pilots"), "callsign") ||
+        !validList(feed.get("controllers"), "callsign") ||
+        !validList(feed.get("atis"), "callsign"))
+        return false;
+
+    std::unordered_map<std::string, VatsimPilot> nextPilots;
+    std::vector<VatsimController> nextControllers;
+    readPilots(feed, nextPilots);
+    readControllers(feed, nextControllers);
+    pilots.swap(nextPilots);
+    controllers.swap(nextControllers);
     return true;
 }
 
