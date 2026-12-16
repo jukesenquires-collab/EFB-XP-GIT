@@ -445,7 +445,8 @@ void makeDirs(const std::string& path);
 xpt::storage::Paths storagePaths() {
     char sys[2048] = "";
     XPLMGetSystemPath(sys);
-    return xpt::storage::resolve(sys, XPLMGetDirectorySeparator());
+    const char* separator = XPLMGetDirectorySeparator();
+    return xpt::storage::resolve(sys, separator && separator[0] ? separator[0] : '\0');
 }
 
 // EFB-XP state lives only under Output/EFB-XP; XPTablet preferences are never read or imported.

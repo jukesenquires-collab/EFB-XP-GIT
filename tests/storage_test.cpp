@@ -43,6 +43,7 @@ int main() {
     ok &= check(posix.airspaceDir == "/opt/xplane/Output/EFB-XP/vatspy", "airspace cache path");
     ok &= check(xpt::storage::resolve("", '/').root.empty(), "missing X-Plane path disables storage resolution");
     ok &= check(xpt::storage::resolve("/opt/xplane", ':').root.empty(), "invalid separator disables storage resolution");
+    ok &= check(xpt::storage::resolve("/opt/xplane", '\0').root.empty(), "missing separator disables storage resolution");
 
     const auto withoutAviTab = xpt::identity::compatibilityPrefixes(false);
     ok &= check(withoutAviTab.datarefs.size() == 1 && withoutAviTab.datarefs[0] == "xptablet", "legacy datarefs are explicit aliases");
