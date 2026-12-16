@@ -538,6 +538,18 @@ int main(int argc, char** argv) {
             std::vector<AcarsMsg> got; std::string err;
             if (!acarsParse("ok {KSBN telex {PDC AAV12 CLRD TO KDTW}} {KSBN cpdlc {/data2/7//WU/CLIMB TO @FL240@}}", got, err) || got.size() != 2 || got[0].text != "PDC AAV12 CLRD TO KDTW"
                 || got[1].min != 7 || got[1].ra != "WU" || got[1].text != "CLIMB TO FL240") { std::printf("FAIL: ACARS poll answer read (%d)\n", (int)got.size()); ++failures; }
+            int min = 77, mrn = 88; std::string ra = "old", text = "old";
+            if (!cpdlcParse("/data2/7/2/WU/CLIMB", min, mrn, ra, text) || min != 7 || mrn != 2 || ra != "WU" || text != "CLIMB"
+                || cpdlcParse("/data2/nope//WU/CLIMB", min, mrn, ra, text) || min != 7 || mrn != 2 || ra != "WU" || text != "CLIMB"
+                || cpdlcParse("/data2/2147483648//WU/CLIMB", min, mrn, ra, text)
+                || cpdlcParse("/data2/7/not-a-number/WU/CLIMB", min, mrn, ra, text)
+                || cpdlcParse("/data2/0//WU/CLIMB", min, mrn, ra, text)) {
+                std::printf("FAIL: malformed CPDLC message numbers accepted\n"); ++failures;
+            }
+            got.clear();
+            if (!acarsParse("ok {KSBN cpdlc {/data2/nope//WU/CLIMB}}", got, err) || got.size() != 1 || !got[0].ra.empty() || got[0].min != 0) {
+                std::printf("FAIL: malformed CPDLC was marked actionable\n"); ++failures;
+            }
             got.clear(); if (acarsParse("error {illegal logon code}", got, err) || err != "illegal logon code") { std::printf("FAIL: ACARS error read: %s\n", err.c_str()); ++failures; }
             if (acarsUrl("ab c", "AAV12", "KSBN", "telex", "HI/THERE") != "https://www.hoppie.nl/acars/system/connect.html?logon=ab+c&from=AAV12&to=KSBN&type=telex&packet=HI%2FTHERE") { std::printf("FAIL: ACARS url\n"); ++failures; }
             if (cpdlcPacket(3, 7, "N", "WILCO") != "/data2/3/7/N/WILCO" || cpdlcPacket(4, 0, "Y", "REQUEST LOGON") != "/data2/4//Y/REQUEST LOGON") { std::printf("FAIL: CPDLC packet\n"); ++failures; }
