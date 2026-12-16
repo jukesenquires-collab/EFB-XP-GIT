@@ -343,6 +343,7 @@ int g_iconsTex = 0;
 int g_logoTex = 0;                   // XPTablet's logo
 int g_logoMaskTex = 0;               // the logo in white (drawn in the theme's colours)
 xpt::Actions g_pendingGround;        // a press on the Ground page, waiting for the flight loop
+xpt::Actions g_pendingPlanActions;   // plan actions collected while drawing, carried out in the flight loop
 
 // X-Plane's weather at the aircraft, the ground services and the ToLiss doors: looked up once, read in the flight loop
 struct SimRefs {
@@ -1349,6 +1350,22 @@ void planStep(const xpt::Actions& act) {
     }
 }
 
+void queuePlanActions(const xpt::Actions& actions) {
+    xpt::Actions& pending = g_pendingPlanActions;
+    pending.planImport = pending.planImport || actions.planImport;
+    pending.planAccept = pending.planAccept || actions.planAccept;
+    pending.planDismiss = pending.planDismiss || actions.planDismiss;
+    pending.planReview = pending.planReview || actions.planReview;
+    pending.planClear = pending.planClear || actions.planClear;
+    pending.planDivert = pending.planDivert || actions.planDivert;
+    pending.planUndoDivert = pending.planUndoDivert || actions.planUndoDivert;
+    pending.planDivertAlt = pending.planDivertAlt || actions.planDivertAlt;
+    if (actions.procEdit != xpt::Actions::PE_NONE) {
+        pending.procEdit = actions.procEdit;
+        pending.procValue = actions.procValue;
+    }
+}
+
 // Settings, Data: where the tablet's data comes from (a few times a second is plenty)
 void dataInfoStep() {
     char sys[2048] = "";
@@ -2286,7 +2303,7 @@ void ensureFrame() {
     if (act.ground != xpt::GA_NONE) g_pendingGround = act;   // carried out from the flight loop, not from inside drawing
     browserStep(act);
     mapStep(act);
-    planStep(act);
+    queuePlanActions(act);
     proceduresStep();
     acarsStep(act);
     xpilotStep(act);
@@ -3975,7 +3992,7 @@ void drawPicture(float left, float top, float sx, float sy, float bright) {
 int mirrorDraw(XPLMDrawingPhase, int, void*) {
     xpt::crashlog::In crashIn_("drawing the picture for Local Connect");
     if (!g_localRunning) return 1;
-    const bool watched = xpt::localserver::clients() > 0;
+    const bool watched = xpt::localserver::pictureClients() > 0;
     g_mirrorScale = watched ? 1.5f : 0.0f;
     const double now = XPLMGetElapsedTime();
     if (!watched || !xpt::mirror::wantsFrame(now, xpt::arcadeOnScreen() || xpt::pointerPending() || now < g_remotePointerUntil)) return 1;   // (EFB-XP: and while a finger is on the device)   // (a game on screen: more pictures a second)
@@ -4031,7 +4048,7 @@ void remoteInput() {
         case xpt::mirror::Input::GAME_KEY: if (xpt::currentApp() == xpt::APP_GAMES && !xpt::tabletTyping()) xpt::gameKeyEvent(in.code, in.down); break;
         }
     }
-    if (xpt::localserver::clients() == 0 && g_remotePointerUntil > now + 1) {   // the device left with its finger down: let go
+    if (xpt::localserver::pictureClients() == 0 && g_remotePointerUntil > now + 1) {   // the device left with its finger down: let go
         xpt::queuePointer(-1000, -1000, 0);
         g_remotePointerUntil = now;
     }
@@ -4041,11 +4058,132 @@ bool picturePrepare() { return false; }   // (no Local Connect build: its few Op
 void drawPicture(float, float, float, float, float) {}
 #endif
 
+void localJsonQuoted(std::string& out, const std::string& value, size_t limit = 0) {
+    size_t n = value.size();
+    if (limit && n > limit) {
+        n = limit;
+        if (n < value.size() && ((unsigned char)value[n] & 0xC0) == 0x80)
+            while (n > 0 && ((unsigned char)value[n] & 0xC0) == 0x80) --n;
+    }
+    out.push_back('"');
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = (unsigned char)value[i];
+        if (c == '"' || c == '\\') { out.push_back('\\'); out.push_back((char)c); }
+        else if (c == '\b') out += "\\b";
+        else if (c == '\f') out += "\\f";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 32) {
+            static const char hex[] = "0123456789abcdef";
+            out += "\\u00"; out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]);
+        } else out.push_back((char)c);
+    }
+    out.push_back('"');
+}
+void localJsonKey(std::string& out, bool& first, const char* key) {
+    if (!first) out.push_back(',');
+    first = false;
+    localJsonQuoted(out, key);
+    out.push_back(':');
+}
+void localJsonText(std::string& out, bool& first, const char* key, const std::string& value, size_t limit = 0) {
+    localJsonKey(out, first, key);
+    localJsonQuoted(out, value, limit);
+}
+void localJsonBool(std::string& out, bool& first, const char* key, bool value) {
+    localJsonKey(out, first, key);
+    out += value ? "true" : "false";
+}
+void localJsonNumber(std::string& out, bool& first, const char* key, double value) {
+    localJsonKey(out, first, key);
+    out += std::isfinite(value) ? std::to_string(value) : "null";
+}
+std::string localPlanJson(const xpt::FlightPlan& p) {
+    if (!p.loaded) return "null";
+    std::string out = "{";
+    bool first = true;
+    localJsonText(out, first, "callsign", p.callsign, 64);
+    localJsonText(out, first, "aircraft", p.aircraft, 64);
+    localJsonText(out, first, "registration", p.registration, 64);
+    localJsonText(out, first, "origin", p.origin, 16);
+    localJsonText(out, first, "originName", p.originName, 160);
+    localJsonText(out, first, "originRunway", p.originRunway, 16);
+    localJsonText(out, first, "destination", p.dest, 16);
+    localJsonText(out, first, "destinationName", p.destName, 160);
+    localJsonText(out, first, "destinationRunway", p.destRunway, 16);
+    localJsonText(out, first, "alternate", p.alternate, 16);
+    localJsonText(out, first, "route", p.route, 2048);
+    localJsonText(out, first, "cruise", p.cruise, 32);
+    localJsonText(out, first, "distanceNm", p.distanceNm, 32);
+    localJsonText(out, first, "ete", p.ete, 32);
+    localJsonText(out, first, "importedAt", p.importedAt, 64);
+    localJsonText(out, first, "status", p.status, 256);
+    localJsonText(out, first, "blockFuel", p.blockFuel, 32);
+    localJsonText(out, first, "tripFuel", p.tripFuel, 32);
+    localJsonText(out, first, "reserveFuel", p.reserveFuel, 32);
+    localJsonText(out, first, "pdfUrl", p.pdfUrl, 2048);
+    localJsonKey(out, first, "weather");
+    out.push_back('[');
+    for (size_t i = 0; i < p.weather.size() && i < 8; ++i) {
+        if (i) out.push_back(',');
+        out.push_back('{');
+        bool itemFirst = true;
+        localJsonText(out, itemFirst, "heading", p.weather[i].head, 128);
+        localJsonText(out, itemFirst, "text", p.weather[i].text, 1000);
+        out.push_back('}');
+    }
+    out.push_back(']');
+    localJsonKey(out, first, "notams");
+    out.push_back('[');
+    for (size_t i = 0; i < p.notams.size() && i < 8; ++i) {
+        if (i) out.push_back(',');
+        out.push_back('{');
+        bool itemFirst = true;
+        localJsonText(out, itemFirst, "heading", p.notams[i].head, 128);
+        localJsonText(out, itemFirst, "text", p.notams[i].text, 1000);
+        out.push_back('}');
+    }
+    out.push_back(']');
+    localJsonText(out, first, "atcPlan", p.atcPlan, 3000);
+    localJsonText(out, first, "ofpText", p.ofpText, 12000);
+    out.push_back('}');
+    return out;
+}
+std::string localSemanticState(const xpt::SimState& s) {
+    std::string out = R"({"type":"state","protocolVersion":1,"simulator":{)";
+    bool simFirst = true;
+    localJsonBool(out, simFirst, "available", s.map.havePos);
+    localJsonText(out, simFirst, "aircraft", s.acfIcao, 32);
+    localJsonBool(out, simFirst, "onGround", s.map.onGround);
+    localJsonNumber(out, simFirst, "latitude", s.map.lat);
+    localJsonNumber(out, simFirst, "longitude", s.map.lon);
+    localJsonNumber(out, simFirst, "altitudeFt", s.map.altFt);
+    localJsonNumber(out, simFirst, "aglFt", s.map.aglFt);
+    localJsonNumber(out, simFirst, "groundSpeedKt", s.map.gsKt);
+    localJsonNumber(out, simFirst, "headingTrue", s.map.hdgTrue);
+    localJsonNumber(out, simFirst, "verticalSpeedFpm", s.map.vsFpm);
+    localJsonKey(out, simFirst, "utc");
+    out += s.map.utc > 0 ? std::to_string(s.map.utc) : "null";
+    out += R"(},"dispatch":{)";
+    bool dispatchFirst = true;
+    localJsonBool(out, dispatchFirst, "configured", !xpt::settings().simbriefUser.empty());
+    localJsonBool(out, dispatchFirst, "busy", s.plan.busy);
+    localJsonText(out, dispatchFirst, "status", !s.plan.status.empty() ? s.plan.status : s.planPreview.status, 256);
+    localJsonBool(out, dispatchFirst, "previewOpen", s.planPreviewOpen);
+    localJsonKey(out, dispatchFirst, "plan");
+    out += localPlanJson(s.plan);
+    localJsonKey(out, dispatchFirst, "preview");
+    out += localPlanJson(s.planPreview);
+    out += "}}";
+    return out;
+}
+
 void localConnectStep() {
     xpt::LocalConnectState& L = g_sim.local;
 #if defined(XPT_LOCAL_CONNECT)
     // who works the tablet now: a device (its keyboard choice), or the sim's mouse; and whether the device should raise its keyboard
-    xpt::setDeviceInput(g_localRunning && xpt::localserver::clients() > 0 && g_lastDeviceDown > g_lastSimDown);
+    xpt::setDeviceInput(g_localRunning && xpt::localserver::pictureClients() > 0 && g_lastDeviceDown > g_lastSimDown);
     if (g_localRunning) { xpt::mirror::setDeviceTyping(xpt::deviceKeysWanted()); xpt::mirror::setRate(xpt::localRefreshRate()); }
     if (g_localRunning) {   // the tablet's theme, for the page's own screens
         static float themeAt = -100; static std::string themeWas;
@@ -4091,6 +4229,17 @@ void localConnectStep() {
     }
     if (!g_localRunning) { L = xpt::LocalConnectState(); L.status = 2; return; }   // (on, but no home network: the page says "No network found")
     const xpt::localserver::Status st = xpt::localserver::status();
+    if (st.state == 2 && xpt::localserver::semanticClients() > 0) {
+        static double stateAt = -100;
+        static bool stateTooLarge = false;
+        if (now - stateAt >= 0.5) {
+            stateAt = now;
+            if (!xpt::localserver::publishSemanticState(localSemanticState(g_sim))) {
+                if (!stateTooLarge) logMsg("local connect: semantic state exceeded the server's message limit");
+                stateTooLarge = true;
+            } else stateTooLarge = false;
+        }
+    }
     L.status = st.state == 0 ? 1 : st.state;
     L.address = st.address; L.error = st.error; L.pairCode = st.pairCode; L.pairName = st.pairName;
     L.devices.clear();
@@ -4294,6 +4443,18 @@ float flightLoop(float dt, float, int, void*) {
     g_sim.charging = fed;
     xpt::crashlog::here("the flight loop: localConnectStep");
     localConnectStep();
+    xpt::Actions planActions = g_pendingPlanActions;
+    g_pendingPlanActions = xpt::Actions();
+#if defined(XPT_LOCAL_CONNECT)
+    std::string remoteAction;
+    for (int n = 0; n < 16 && xpt::localserver::pollAction(remoteAction); ++n) {
+        if (remoteAction == "dispatch.fetch") planActions.planImport = true;
+        else if (remoteAction == "dispatch.accept" && g_sim.planPreview.loaded) planActions.planAccept = true;
+        else if (remoteAction == "dispatch.dismiss" && g_sim.planPreview.loaded) planActions.planDismiss = true;
+        else if (remoteAction == "dispatch.review" && g_sim.planPreview.loaded) planActions.planReview = true;
+    }
+#endif
+    planStep(planActions);
     if (xpt::takeSettingsChanged()) saveSettings();
     rememberWindow();
     browserIdleStep();

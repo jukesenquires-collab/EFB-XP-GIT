@@ -57,8 +57,9 @@ namespace fs = std::filesystem;
 
 constexpr std::size_t kMaxRequest = 8192;            // an HTTP request's headers
 constexpr std::size_t kMaxMessage = 4096;            // one message from a device (a touch, a key: all small)
+constexpr std::size_t kMaxSemanticState = 128 * 1024;
 constexpr std::size_t kHoldBack = 768 * 1024;        // a device this far behind is sent nothing more until the next whole picture
-constexpr int kMaxConnections = 16, kMaxDevices = 4, kMaxIncoming = 512;
+constexpr int kMaxConnections = 16, kMaxDevices = 4, kMaxIncoming = 512, kMaxActions = 32;
 constexpr int kPairTries = 5;
 const std::chrono::seconds kHandshakeTime(10), kRequestTime(10), kPairTime(120), kLockout(60), kPingEvery(15), kSilence(45);
 
@@ -75,9 +76,11 @@ struct Shared {
     std::deque<std::pair<std::string, bool>> frames;   // pieces of the picture to send (whole ones marked)
     bool wantKey = true;
     std::deque<Incoming> incoming;
+    std::deque<std::string> actions;
     std::vector<std::string> forget;
     bool deny = false;
-    int clients = 0;
+    int clients = 0, pictureClients = 0, semanticClients = 0;
+    std::string semanticState = R"({"type":"state","protocolVersion":1,"simulator":{"available":false},"dispatch":{"configured":false,"busy":false,"status":"Waiting for simulator state","plan":null,"preview":null}})";
     std::string theme = "{}";
 };
 Shared g;
@@ -178,9 +181,13 @@ struct Conn {
     std::string msg;
     bool msgOpen = false;
     bool authed = false;
+    bool semantic = false;
+    std::string lastSemanticState;
     std::string hash, name, kind;
     int battery = -1;
     bool charging = false;
+    Clock::time_point lastAction;
+    bool hasAction = false;
     bool needKey = true;           // nothing is sent to it until the next whole picture
     Clock::time_point lastPing, lastHeard;
     Conn() { mbedtls_net_init(&net); mbedtls_ssl_init(&ssl); }
@@ -536,6 +543,57 @@ struct Server {
             if (m.size() >= 3) { const int b = (unsigned char)m[1]; c.battery = b == 0 ? -1 : std::min(100, b - 1); c.charging = m[2] != 0; dirty = true; }
             return;
         }
+        if (type == 'S') {
+            if (!c.authed) return;
+            const int version = (int)in.var();
+            if (!in.ok || m.size() != 2 || version != kSemanticProtocolVersion) {
+                frame(c, 1, R"({"type":"error","code":"protocol_version","message":"Reload this page to update the remote EFB."})");
+                return;
+            }
+            c.semantic = true;
+            c.needKey = false;
+            c.lastSemanticState.clear();
+            std::string state;
+            { std::lock_guard<std::mutex> lk(g.mx); state = g.semanticState; }
+            frame(c, 1, state);
+            c.lastSemanticState = std::move(state);
+            dirty = true;
+            return;
+        }
+        if (type == 'A') {
+            if (!c.authed || !c.semantic) return;
+            const int version = (int)in.var();
+            const std::string action = in.str(64);
+            if (!in.ok || version != kSemanticProtocolVersion || m.size() != action.size() + 3) {
+                frame(c, 1, R"({"type":"error","code":"invalid_action","message":"The requested action was not accepted."})");
+                return;
+            }
+            if (action != "dispatch.fetch" && action != "dispatch.accept" &&
+                action != "dispatch.dismiss" && action != "dispatch.review") {
+                frame(c, 1, R"({"type":"error","code":"unsupported_action","message":"That remote action is not available."})");
+                return;
+            }
+            if (c.hasAction && now - c.lastAction < std::chrono::milliseconds(250)) {
+                frame(c, 1, R"({"type":"error","code":"rate_limited","message":"Please wait before sending another action."})");
+                return;
+            }
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> lk(g.mx);
+                if ((int)g.actions.size() < kMaxActions) {
+                    g.actions.push_back(action);
+                    queued = true;
+                }
+            }
+            if (!queued) {
+                frame(c, 1, R"({"type":"error","code":"busy","message":"The simulator action queue is busy. Try again shortly."})");
+                return;
+            }
+            c.lastAction = now;
+            c.hasAction = true;
+            frame(c, 1, std::string(R"({"type":"ack","action":")") + action + R"(","status":"queued"})");
+            return;
+        }
         if (type == 'I') {   // a touch, a scroll, a key
             if (m.size() > 64) { c.st = Conn::DEAD; return; }
             Incoming inc;
@@ -583,7 +641,7 @@ struct Server {
         bool want = false;
         for (auto& cp : conns) {
             Conn& c = *cp;
-            if (!c.authed || c.st != Conn::WS || c.closeAfterSend) continue;
+            if (!c.authed || c.semantic || c.st != Conn::WS || c.closeAfterSend) continue;
             for (const auto& f : frames) {
                 if (c.needKey && !f.second) continue;
                 if (c.outBytes > kHoldBack) { c.needKey = true; continue; }
@@ -594,6 +652,18 @@ struct Server {
         }
         std::lock_guard<std::mutex> lk(g.mx);
         g.wantKey = want;
+    }
+
+    void distributeSemantic() {
+        std::string state;
+        { std::lock_guard<std::mutex> lk(g.mx); state = g.semanticState; }
+        for (auto& cp : conns) {
+            Conn& c = *cp;
+            if (!c.authed || !c.semantic || c.st != Conn::WS || c.closeAfterSend || c.lastSemanticState == state) continue;
+            if (c.outBytes > kHoldBack) continue;
+            frame(c, 1, state);
+            c.lastSemanticState = state;
+        }
     }
 
     void step(Conn& c, Clock::time_point now) {
@@ -675,17 +745,22 @@ struct Server {
         s.state = 2;
         s.address = "https://" + cfg.bindIp + ":" + std::to_string(port);
         if (pending.conn != 0) { s.pairCode = pending.code; s.pairName = pending.name; }
-        int n = 0;
+        int n = 0, pictures = 0, semantic = 0;
         for (const Paired& p : paired) {
             Device d;
             d.name = p.name; d.kind = p.kind; d.lastSeen = p.lastSeen;
-            for (const auto& c : conns) if (c->st == Conn::WS && c->authed && c->hash == p.hash) { d.connected = true; d.batteryPct = c->battery; d.charging = c->charging; }
+            for (const auto& c : conns) if (c->st == Conn::WS && c->authed && c->hash == p.hash) {
+                d.connected = true; d.batteryPct = c->battery; d.charging = c->charging;
+                if (c->semantic) ++semantic; else ++pictures;
+            }
             if (d.connected) ++n;
             s.devices.push_back(d);
         }
         std::lock_guard<std::mutex> lk(g.mx);
         g.status = s;
         g.clients = n;
+        g.pictureClients = pictures;
+        g.semanticClients = semantic;
     }
 
     void run() {
@@ -709,6 +784,7 @@ struct Server {
             const Clock::time_point now = Clock::now();
             acceptAll(now);
             distribute();
+            distributeSemantic();
             for (auto& c : conns) step(*c, now);
             commands(now);
             for (auto it = conns.begin(); it != conns.end();) {
@@ -748,7 +824,9 @@ void start(const Config& c) {
         std::lock_guard<std::mutex> lk(g.mx);
         g.status = Status();
         g.status.state = 1;
-        g.incoming.clear(); g.forget.clear(); g.frames.clear(); g.wantKey = true; g.deny = false; g.clients = 0;
+        g.incoming.clear(); g.actions.clear(); g.forget.clear(); g.frames.clear(); g.wantKey = true; g.deny = false;
+        g.clients = 0; g.pictureClients = 0; g.semanticClients = 0;
+        g.semanticState = R"({"type":"state","protocolVersion":1,"simulator":{"available":false},"dispatch":{"configured":false,"busy":false,"status":"Waiting for simulator state","plan":null,"preview":null}})";
     }
     g_run.store(true);
     g_thread = std::thread(guarded("Local Connect server", [c]() { threadMain(c); }));
@@ -759,18 +837,21 @@ void stop() {
     if (g_thread.joinable()) g_thread.join();
     std::lock_guard<std::mutex> lk(g.mx);
     g.status = Status();
-    g.clients = 0;
+    g.clients = 0; g.pictureClients = 0; g.semanticClients = 0;
     g.incoming.clear();
+    g.actions.clear();
 }
 
 Status status() { std::lock_guard<std::mutex> lk(g.mx); return g.status; }
 int clients() { std::lock_guard<std::mutex> lk(g.mx); return g.clients; }
+int pictureClients() { std::lock_guard<std::mutex> lk(g.mx); return g.pictureClients; }
+int semanticClients() { std::lock_guard<std::mutex> lk(g.mx); return g.semanticClients; }
 void forget(const std::string& name) { std::lock_guard<std::mutex> lk(g.mx); if (g.forget.size() < 64) g.forget.push_back(name); }
 void denyPairing() { std::lock_guard<std::mutex> lk(g.mx); g.deny = true; }
 
 void publishFrame(const std::string& message, bool key) {
     std::lock_guard<std::mutex> lk(g.mx);
-    if (g.clients == 0) { g.frames.clear(); return; }
+    if (g.pictureClients == 0) { g.frames.clear(); return; }
     if (key) g.frames.clear();   // (a whole picture replaces whatever was waiting)
     if (g.frames.size() < 12) g.frames.emplace_back(message, key);
 }
@@ -782,6 +863,21 @@ bool poll(Incoming& in) {
     if (g.incoming.empty()) return false;
     in = std::move(g.incoming.front());
     g.incoming.pop_front();
+    return true;
+}
+
+bool pollAction(std::string& action) {
+    std::lock_guard<std::mutex> lk(g.mx);
+    if (g.actions.empty()) return false;
+    action = std::move(g.actions.front());
+    g.actions.pop_front();
+    return true;
+}
+
+bool publishSemanticState(const std::string& json) {
+    if (json.size() > kMaxSemanticState) return false;
+    std::lock_guard<std::mutex> lk(g.mx);
+    g.semanticState = json;
     return true;
 }
 

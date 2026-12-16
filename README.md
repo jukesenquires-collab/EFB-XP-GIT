@@ -29,27 +29,24 @@ folder and opens in the tablet's Documents app. The forum description is `docs/f
 
 ## Local Connect
 
-The tablet on a phone or iPad on the same Wi-Fi, as a mirror of the one in the sim: Settings, Local Connect, switch it on, and
-open the address it shows in the device's browser. The browser warns once that the connection is not private, because the
-certificate is one your own computer made (choose Advanced or Show Details, then continue). The device then asks for the 6-digit
-code XPTablet shows in the sim; after that it comes straight in each time.
+Open Settings > Local Connect, switch it on, and visit the shown address in a phone, tablet, or computer browser on the same
+private network. The browser may warn that the TLS certificate was created on the simulator computer; continue only if you trust
+that computer. Enter the pairing code shown in X-Plane once; the device then reconnects with its stored token.
 
-The device shows the picture of the tablet in the sim and works it by touch: the same page, everything on it (web apps,
-documents, WXPlane's page included), whether or not the tablet is on screen in the sim. What is opened on the device is opened
-on the cockpit's tablet, and the other way round: it is one tablet.
+Local Connect is a responsive semantic client, not a stream of cockpit screenshots. Its initial remote slice shows live aircraft
+position and flight values plus the active SimBrief OFP and any fetched preview. From Dispatch it can fetch the latest OFP,
+review its briefing, then import or dismiss that preview through EFB-XP's existing flow. The cockpit and remote view use the same
+EFB-XP state. Other EFB-XP apps are not yet implemented in the remote client and remain available in the cockpit and popup.
 
-How it is kept safe: off until switched on; it listens only on the computer's home-network address and answers only private
-addresses; everything is encrypted (TLS 1.2, Mbed TLS); a device must be paired with the code shown in the sim (five wrong tries
-and that address waits a minute); the computer keeps only the hash of each device's token, and Forget removes a device. A paired
-device can do whatever the tablet can, so pair only devices you would hand the tablet to.
+The server remains off until enabled, binds only to the computer's private-network address, and requires TLS, a same-origin
+WebSocket, and one-time device pairing. Five wrong pairing codes lock out that address for a minute; only token hashes are
+stored, and Forget removes a device. Up to four paired devices can connect. A paired device can read flight and Dispatch data
+and request the supported Dispatch actions, so pair only devices you trust.
 
-What it costs: while a device is connected, the tablet is drawn once more into a texture and read back when its picture changes
-(15 times a second at most, about 1200 x 720); compressing it is done on another thread.
-
-Source: `src/localserver.cpp` (the server and pairing), `src/localmirror.cpp` (the picture and the touches), `src/localpage.h`
-(the page the device opens), and in `src/plugin.cpp` the picture being taken (OpenGL) and the touches fed to the tablet. Tests:
-`ctest` (the server over real TLS) and `tests/e2e_localconnect.mjs` (a real browser pairing, shown the picture, working the
-tablet by touch, against `tests/local_host.cpp`, a stand-in for the plugin that draws the picture without a graphics card).
+Source: `src/localserver.cpp` (TLS server, pairing, and semantic protocol), `src/localpage.h` (responsive client), and
+`src/plugin.cpp` (live state and Dispatch actions). Tests: `ctest` (server over real TLS) and
+`tests/e2e_localconnect.mjs` (browser pairing, live-state rendering, responsive layout, and a Dispatch request against
+`tests/local_host.cpp`, a stand-in for the simulator plugin).
 
 ## Build
 

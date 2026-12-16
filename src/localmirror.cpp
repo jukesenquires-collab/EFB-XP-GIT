@@ -168,7 +168,7 @@ void stop() {
 void setRate(int perSecond) { kMinGap = 1.0 / std::max(15, std::min(60, perSecond)); }
 bool wantsFrame(double now, bool fast) {
     if (g_busy.load() || now - g_lastAsk < (fast ? std::min(kMinGap, kMinGapFast) : kMinGap)) return false;
-    if (localserver::clients() <= 0) return false;
+    if (localserver::pictureClients() <= 0) return false;
     g_lastAsk = now;
     return true;
 }

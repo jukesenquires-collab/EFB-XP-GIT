@@ -104,8 +104,8 @@ PaxDoorModeArray has 4 values, CargoDoorModeArray 3 (forward, aft, bulk), both w
 ### Performance (Settings, Performance; 1.1.0)
 
 - **Tablet Frame Rate** 15 / 20 / 30 / 60 / Max (default 30; key `tablet_fps`, 0 Max): the tablet builds its picture at most that
-  often, kept to the rate on average whatever X-Plane's own frame rate; between, the last picture is drawn again. Local Connect's
-  devices get the same rate (its own Refresh Rate slider is gone; Max sends 60 a second).
+  often, kept to the rate on average whatever X-Plane's own frame rate; between, the last picture is drawn again. The current
+  Local Connect client receives semantic state updates instead of sampling this picture.
 - Web pages not on screen are paused: the helper is told (CMD_VISIBLE), Chromium stops drawing the shown tab (its sound plays on),
   no pictures are taken or copied to the graphics card, and hidden tabs give back their last picture's memory.
 - **Close Unused Web Pages** Never / 5 / 15 / 30 Min (key `web_close_min`): Chromium quits once no page has been on screen that long

@@ -46,11 +46,11 @@ Free. Windows, macOS and Linux. X-Plane 12.
 
 ## Local Connect
 
-Settings > Local Connect, switch it on, and open the address it shows in the browser of a phone or iPad on the same Wi-Fi. The browser warns once that the connection is not private, because the certificate is one your own computer made: choose Advanced or Show Details, then continue. Enter the 6-digit code XPTablet shows in the sim, and after that the device comes straight in each time.
+Settings > Local Connect, switch it on, and open the address it shows in a browser on a phone, tablet, or computer on the same private network. The browser may warn that the TLS certificate was created on your simulator computer; continue only if you trust that computer. Enter the 6-digit code shown in X-Plane once; the device reconnects with its stored token.
 
-The device shows the tablet in the sim and works it by touch. It is one tablet: what you open on the device is open in the cockpit.
+Local Connect is a responsive semantic view, not a screenshot mirror. The current remote client shows live aircraft position and flight values and the active or pending SimBrief OFP. You can fetch an OFP, review it, then import or dismiss the preview through EFB-XP's existing flow. Both clients use the same EFB-XP state. Other apps are not yet part of the remote client and remain available in the cockpit and popup.
 
-How it is kept safe: it is off until you switch it on, it answers only on your home network, everything is encrypted, each device is paired once with a code shown in the sim, and you can remove a device at any time.
+The server is off until enabled, binds only to a private-network address, and requires TLS, a same-origin WebSocket, and one-time device pairing. Five wrong codes lock out that address for a minute; only token hashes are stored, and paired devices can be removed in Settings.
 
 ## Good to know
 

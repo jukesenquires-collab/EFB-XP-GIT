@@ -1,6 +1,4 @@
-// Local Connect's page: what a paired phone or tablet opens. It shows the picture of the tablet in the sim and sends touches,
-// scrolls and keys back (src/localmirror.h); before that, it asks once for the pairing code shown in the sim.
-// One small page, no libraries. (In pieces: some compilers limit the length of one string.)
+// Local Connect's semantic browser client. It renders shared EFB-XP state, not a stream of tablet pixels.
 #pragma once
 
 namespace xpt {
@@ -10,290 +8,328 @@ R"XPT(<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101827">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black">
-<meta name="theme-color" content="#000000">
-<meta name="apple-mobile-web-app-title" content="EFB-XP">
-<meta name="application-name" content="EFB-XP">
 <link rel="apple-touch-icon" href="data:image/png;base64,%XPT_ICON%">
 <link rel="icon" type="image/png" href="data:image/png;base64,%XPT_ICON%">
-<title>EFB-XP</title>
+<title>EFB-XP Remote</title>
 <style>
-html, body { margin: 0; height: 100%; background: #000; color: #ecf1fa; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; overscroll-behavior: none; }
-#wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-        padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
-        -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-canvas { display: none; touch-action: none; -webkit-tap-highlight-color: transparent; outline: none; background: #000; }
-:root { --top: #0a1226; --bot: #16264d; --accent: #4c8dff; --accentLite: #6ea3ff; }
-#panel { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 20px;
-         background: linear-gradient(180deg, var(--top) 0%, var(--bot) 100%); transition: background .6s; }
-#card { width: 100%; max-width: 380px; text-align: center; }
-#brand { margin: 0 auto 24px; }
-#brand img { display: block; width: 180px; max-width: 60%; height: auto; margin: 0 auto; }
-h1 { font-size: 19px; font-weight: 700; margin: 0 0 6px; }
-p { margin: 0 0 16px; color: #9fb0cc; font-size: 14px; }
-#code { display: none; width: 100%; box-sizing: border-box; font: 700 30px/1.2 ui-monospace, Menlo, Consolas, monospace; letter-spacing: 12px; text-align: center; padding: 12px 0 12px 12px;
-        color: #ecf1fa; background: rgba(10, 20, 38, .9); border: 1.5px solid rgba(255, 255, 255, .16); border-radius: 14px; outline: none; }
-#code:focus { border-color: var(--accentLite); }
-#msg { min-height: 20px; margin-top: 12px; color: #ffb454; font-size: 14px; }
-#again { display: none; margin: 14px auto 0; font: 600 15px system-ui, sans-serif; color: #fff; background: var(--accent); border: 0; border-radius: 999px; padding: 10px 26px; }
-.tool { display: none; position: fixed; z-index: 5; width: 40px; height: 40px; border-radius: 12px; border: 0; padding: 0;
-        background: rgba(10, 20, 38, .72); color: #ecf1fa; font: 600 18px system-ui, sans-serif; transition: opacity .4s; -webkit-tap-highlight-color: transparent; }
-#fs { top: calc(10px + env(safe-area-inset-top, 0px)); right: calc(10px + env(safe-area-inset-right, 0px)); display: none; align-items: center; justify-content: center;
-      background: rgba(10, 20, 38, .82); border: 1.5px solid rgba(255, 255, 255, .35); box-shadow: 0 2px 10px rgba(0, 0, 0, .45); cursor: pointer; }
-#fs svg { display: block; margin: auto; }
-#fshint { display: none; position: fixed; z-index: 6; top: calc(58px + env(safe-area-inset-top, 0px)); right: calc(10px + env(safe-area-inset-right, 0px)); max-width: 240px;
-          padding: 10px 12px; border-radius: 12px; background: rgba(10, 20, 38, .94); color: #ecf1fa; font-size: 13px; line-height: 1.35; box-shadow: 0 4px 16px rgba(0, 0, 0, .5); }
-#kbbtn { bottom: calc(12px + env(safe-area-inset-bottom, 0px)); right: calc(10px + env(safe-area-inset-right, 0px)); width: auto; padding: 0 14px; font-size: 14px; background: var(--accent); }
-#kb { position: fixed; left: -1000px; top: 0; width: 10px; height: 10px; opacity: 0; font-size: 16px; }
-#turn { display: none; position: fixed; left: 0; right: 0; bottom: calc(14px + env(safe-area-inset-bottom, 0px)); text-align: center; color: #93a4c0; font-size: 13px; pointer-events: none; }
+:root { color-scheme: dark; --bg: #0b111c; --panel: #121d2c; --panel2: #182538; --line: #2a3a50; --text: #edf3fa; --muted: #9aabc0; --accent: #6ea3ff; --good: #55d6a0; --warn: #ffbf69; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+button, input { font: inherit; }
+button { min-height: 46px; border: 0; border-radius: 12px; padding: 10px 16px; color: #07101e; background: var(--accent); font-weight: 700; cursor: pointer; touch-action: manipulation; }
+button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--line); }
+button:disabled { opacity: .48; cursor: not-allowed; }
+a { color: var(--accent); }
+header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: max(14px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) 14px max(20px, env(safe-area-inset-left)); background: rgba(11,17,28,.94); border-bottom: 1px solid var(--line); backdrop-filter: blur(12px); }
+.brand { display: flex; align-items: center; gap: 12px; font-size: 18px; font-weight: 750; letter-spacing: .01em; }
+.brand img { width: 36px; height: 36px; object-fit: contain; }
+.connection { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; white-space: nowrap; }
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--warn); }
+.connection[data-state="connected"] .dot { background: var(--good); }
+main { width: min(1120px, 100%); margin: 0 auto; padding: 26px max(18px, env(safe-area-inset-right)) max(42px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left)); }
+.intro { margin-bottom: 22px; }
+h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); line-height: 1.15; }
+.intro p, .subtle { color: var(--muted); }
+.intro p { margin: 8px 0 0; }
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+.card { min-width: 0; padding: 20px; border: 1px solid var(--line); border-radius: 18px; background: var(--panel); box-shadow: 0 10px 30px rgba(0,0,0,.12); }
+.card h2 { margin: 0 0 4px; font-size: 20px; }
+.card-head { display: flex; align-items: start; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+.eyebrow { color: var(--muted); font-size: 12px; font-weight: 750; letter-spacing: .1em; text-transform: uppercase; }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.metric { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel2); }
+.metric span { display: block; color: var(--muted); font-size: 12px; }
+.metric strong { display: block; overflow-wrap: anywhere; margin-top: 4px; font-size: 17px; }
+.route { margin: 16px 0 0; padding: 12px; border-radius: 12px; background: var(--panel2); overflow-wrap: anywhere; }
+.route strong { display: block; margin-bottom: 4px; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.plan { margin-top: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel2); }
+.plan h3 { margin: 0 0 8px; font-size: 17px; }
+.plan dl { display: grid; grid-template-columns: minmax(90px, .7fr) 1.3fr; gap: 5px 12px; margin: 0; }
+.plan dt { color: var(--muted); }
+.plan dd { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.plan details { margin-top: 12px; }
+.plan summary { color: var(--accent); cursor: pointer; }
+.brief-list { display: grid; gap: 8px; margin-top: 10px; }
+.brief-item { padding: 10px; border-radius: 10px; background: rgba(11,17,28,.7); }
+.brief-item strong { display: block; margin-bottom: 3px; }
+.brief-item p, pre { margin: 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.status-line { min-height: 24px; margin: 10px 0 0; color: var(--muted); }
+#gate { position: fixed; inset: 0; z-index: 5; display: grid; place-items: center; padding: 24px; background: var(--bg); }
+#gate[hidden], #app[hidden], #pair-form[hidden], #retry[hidden] { display: none; }
+.gate-card { width: min(430px, 100%); padding: 28px; border: 1px solid var(--line); border-radius: 20px; background: var(--panel); }
+.gate-card h1 { margin-bottom: 8px; font-size: 24px; }
+.gate-card p { color: var(--muted); }
+#pair-form { display: flex; gap: 10px; margin-top: 18px; }
+#code { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 12px; padding: 10px; background: var(--bg); color: var(--text); text-align: center; font: 700 24px ui-monospace, monospace; letter-spacing: .22em; }
+.error { color: var(--warn) !important; }
+@media (max-width: 760px) {
+  header { padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); }
+  main { padding-top: 20px; }
+  .grid { grid-template-columns: 1fr; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card { padding: 16px; }
+  #pair-form { flex-direction: column; }
+  #code { min-height: 52px; }
+}
 </style>
 </head>
 <body>
-<div id="wrap"><canvas id="canvas" width="800" height="480"></canvas></div>
-<div id="turn">Turn your device sideways for a larger tablet.</div>
-<button id="fs" class="tool" type="button" aria-label="Full Screen" title="Full Screen"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path id="fsin" d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/><path id="fsout" style="display:none" d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg></button>
-<div id="fshint">To fill the screen on iPhone: tap Share, then Add To Home Screen, and open EFB-XP from there.</div>
-<button id="kbbtn" class="tool" type="button">Keyboard</button>
-<textarea id="kb" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Typing"></textarea>
-<div id="panel"><div id="card">
-  <div id="brand"><img alt="EFB-XP" src="data:image/png;base64,%XPT_LOGO%"></div>
-  <h1 id="title">Connecting To EFB-XP</h1>
-  <p id="hint">Looking for EFB-XP on your computer...</p>
-  <input id="code" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" aria-label="Pairing code">
-  <div id="msg"></div>
-  <button id="again" type="button">Try Again</button>
-</div></div>
+<div id="gate">
+  <section class="gate-card" aria-labelledby="gate-title">
+    <h1 id="gate-title">Connecting to EFB-XP</h1>
+    <p id="gate-message" role="status" aria-live="polite">Establishing a secure connection to the simulator...</p>
+    <form id="pair-form" hidden>
+      <label for="code" class="subtle">Enter the 6-digit code shown in X-Plane</label>
+      <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" aria-label="Pairing code" required>
+      <button type="submit">Pair device</button>
+    </form>
+    <button id="retry" class="secondary" type="button" hidden>Reload and try again</button>
+  </section>
+</div>
+<div id="app" hidden>
+  <header>
+    <div class="brand"><img alt="" src="data:image/png;base64,%XPT_LOGO%">EFB-XP <span class="subtle">Remote</span></div>
+    <div class="connection" id="connection" data-state="connecting" role="status" aria-live="polite"><span class="dot"></span><span id="connection-label">Connecting</span></div>
+  </header>
+  <main>
+    <div class="intro">
+      <h1>Flight overview</h1>
+      <p>Live simulator data and Dispatch information, shared with the EFB-XP session in X-Plane.</p>
+    </div>
+    <div class="grid">
+      <section class="card" aria-labelledby="flight-title">
+        <div class="card-head"><div><div class="eyebrow">Simulator</div><h2 id="flight-title">Flight status</h2></div><span class="subtle" id="sim-state">Waiting for simulator</span></div>
+        <div class="metrics">
+          <div class="metric"><span>Aircraft</span><strong id="aircraft">—</strong></div>
+          <div class="metric"><span>Altitude</span><strong id="altitude">—</strong></div>
+          <div class="metric"><span>Ground speed</span><strong id="speed">—</strong></div>
+          <div class="metric"><span>Heading</span><strong id="heading">—</strong></div>
+          <div class="metric"><span>Vertical speed</span><strong id="vertical-speed">—</strong></div>
+          <div class="metric"><span>Height AGL</span><strong id="agl">—</strong></div>
+          <div class="metric"><span>Latitude</span><strong id="latitude">—</strong></div>
+          <div class="metric"><span>Longitude</span><strong id="longitude">—</strong></div>
+        </div>
+        <div class="route"><strong>Active route</strong><span id="active-route">No flight plan imported</span></div>
+      </section>
+      <section class="card" aria-labelledby="dispatch-title">
+        <div class="card-head"><div><div class="eyebrow">Dispatch</div><h2 id="dispatch-title">SimBrief OFP</h2></div></div>
+        <p class="subtle" id="dispatch-status" aria-live="polite">Waiting for simulator state.</p>
+        <div id="active-plan"></div>
+        <div id="preview-plan"></div>
+        <div class="actions"><button id="fetch-plan" type="button">Fetch latest OFP</button></div>
+        <p class="status-line" id="action-status" role="status" aria-live="polite"></p>
+      </section>
+    </div>
+    <p class="subtle">This remote client currently covers flight overview and Dispatch. Other EFB-XP apps remain available in the cockpit and popup.</p>
+  </main>
+</div>
 )XPT",
 R"XPT(<script>
 (function () {
   'use strict';
-  var VERSION = 4, TOKEN = 'efbxp.lc.token';
+  var PAGE_VERSION = 5, SEMANTIC_VERSION = 1, TOKEN_KEY = 'efbxp.remote.token';
+  var socket = null, retryTimer = 0, retryDelay = 1000, shouldReconnect = true, state = null;
   var $ = function (id) { return document.getElementById(id); };
-  var canvas = $('canvas'), ctx = canvas.getContext('2d'), wrap = $('wrap'), panel = $('panel'), code = $('code');
-  var ws = null, stop = false, reload = false, live = false, fullW = 800, fullH = 480, chain = Promise.resolve(), gotPicture = false;
-
-  function show(title, hint, opts) {   // the card over the picture: connecting, the code, or why not
-    opts = opts || {};
-    panel.style.display = 'flex'; canvas.style.display = 'none'; $('turn').style.display = 'none';
-    $('fs').style.display = 'none'; $('fshint').style.display = 'none';
-    $('title').textContent = title; $('hint').textContent = hint || '';
-    code.style.display = opts.code ? 'block' : 'none';
-    $('again').style.display = opts.again ? 'block' : 'none';
-    $('msg').textContent = opts.msg || '';
-    if (opts.code) { code.value = ''; setTimeout(function () { try { code.focus(); } catch (e) {} }, 50); }
+  var gate = $('gate'), app = $('app'), gateMsg = $('gate-message'), pairForm = $('pair-form'), code = $('code');
+  var connection = $('connection'), connectionLabel = $('connection-label');
+  function toBytes(values) { return new Uint8Array(values); }
+  function encodeVar(out, n) { while (n >= 128) { out.push((n & 127) | 128); n = Math.floor(n / 128); } out.push(n); }
+  function encodeString(out, value) { var bytes = new TextEncoder().encode(value); encodeVar(out, bytes.length); for (var i = 0; i < bytes.length; i++) out.push(bytes[i]); }
+  function send(values) { if (socket && socket.readyState === WebSocket.OPEN) socket.send(toBytes(values)); }
+  function messageText(bytes, offset) {
+    var n = 0, shift = 0, b;
+    do { if (offset >= bytes.length || shift > 28) return ''; b = bytes[offset++]; n |= (b & 127) << shift; shift += 7; } while (b & 128);
+    return new TextDecoder().decode(bytes.subarray(offset, Math.min(bytes.length, offset + n)));
   }
-  function fit() {   // the picture as large as the screen allows, in its own shape
-    var cs = getComputedStyle(wrap);
-    var vw = wrap.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight), vh = wrap.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
-    var k = Math.min(vw / fullW, vh / fullH);
-    canvas.style.width = Math.floor(fullW * k) + 'px'; canvas.style.height = Math.floor(fullH * k) + 'px';
-    $('turn').style.display = live && gotPicture && vh > vw * 1.05 ? 'block' : 'none';
-  }
-  function kind() {
+  function deviceKind() {
     var ua = navigator.userAgent || '';
     if (/iPhone|iPod/.test(ua)) return 'iPhone';
     if (/iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) return 'iPad';
     if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Android phone' : 'Android tablet';
     return 'Computer';
   }
-  function bytes() { var a = []; for (var i = 0; i < arguments.length; ++i) a.push(arguments[i]); return a; }
-  function str(a, s) { var u = new TextEncoder().encode(s), n = u.length; while (n >= 0x80) { a.push((n & 0x7F) | 0x80); n >>>= 7; } a.push(n); for (var i = 0; i < u.length; ++i) a.push(u[i]); }
-  function send(a) { if (ws && ws.readyState === 1) ws.send(new Uint8Array(a)); }
-  function text(u, at) { var n = 0, sh = 0, c; do { c = u[at++]; n |= (c & 0x7F) << sh; sh += 7; } while (c & 0x80 && at < u.length); return new TextDecoder().decode(u.subarray(at, at + n)); }
-
-  // ---- the tablet's theme on these screens (kept for the next visit, so the page opens in it) ----
-  var THEME = 'efbxp.lc.theme';
-  function applyTheme(t) {
-    if (!t || !t.top) return;
-    var r = document.documentElement.style;
-    r.setProperty('--top', t.top); r.setProperty('--bot', t.bot); r.setProperty('--accent', t.accent); r.setProperty('--accentLite', t.accentLite || t.accent);
-    var m = document.querySelector('meta[name="theme-color"]'); if (m) m.setAttribute('content', t.top);
+  function setConnection(value, label) { connection.dataset.state = value; connectionLabel.textContent = label; }
+  function showGate(message, pairing, error) {
+    gate.hidden = false; app.hidden = true; gateMsg.textContent = message;
+    gateMsg.className = error ? 'error' : '';
+    pairForm.hidden = !pairing;
+    $('retry').hidden = !error;
+    if (pairing) { code.value = ''; window.setTimeout(function () { code.focus(); }, 40); }
   }
-  try { applyTheme(JSON.parse(localStorage.getItem(THEME) || 'null')); } catch (e) {}
-  function theme() {
-    fetch('/theme', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (t) {
-      if (!t || !t.top) return;
-      applyTheme(t); try { localStorage.setItem(THEME, JSON.stringify(t)); } catch (e) {}
-    }).catch(function () {});
+  function request(action) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) { $('action-status').textContent = 'Not connected. Reconnect before sending an action.'; return; }
+    var out = [65]; encodeVar(out, SEMANTIC_VERSION); encodeString(out, action); send(out);
+    $('action-status').textContent = 'Sending request to EFB-XP...';
   }
-  setInterval(function () { if (panel.style.display !== 'none') theme(); }, 8000);   // (its screens shown: a theme changed in the sim follows)
-
+  function safeText(id, value, fallback) { $(id).textContent = value === null || value === undefined || value === '' ? (fallback || '—') : String(value); }
+  function number(value, suffix, digits) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
+    return new Intl.NumberFormat(undefined, { maximumFractionDigits: digits === undefined ? 0 : digits }).format(value) + (suffix || '');
+  }
+  function addBrief(parent, title, text) {
+    var item = document.createElement('div'), head = document.createElement('strong'), body = document.createElement('p');
+    item.className = 'brief-item'; head.textContent = title || 'Briefing'; body.textContent = text || '';
+    item.appendChild(head); item.appendChild(body); parent.appendChild(item);
+  }
+  function renderPlan(container, plan, preview) {
+    container.replaceChildren();
+    if (!plan) return;
+    var box = document.createElement('section'), title = document.createElement('h3'), dl = document.createElement('dl');
+    box.className = 'plan';
+    title.textContent = preview ? 'OFP preview — review before import' : 'Imported operational flight plan';
+    box.appendChild(title);
+    var rows = [
+      ['Flight', [plan.callsign, plan.aircraft].filter(Boolean).join(' · ')],
+      ['Route', [plan.origin, plan.destination, plan.alternate ? 'ALT ' + plan.alternate : ''].filter(Boolean).join(' → ')],
+      ['Runways', [plan.originRunway, plan.destinationRunway].filter(Boolean).join(' / ')],
+      ['Route string', plan.route], ['Cruise', plan.cruise], ['Distance', plan.distanceNm ? plan.distanceNm + ' nm' : ''],
+      ['Estimated time', plan.ete], ['Block fuel', plan.blockFuel], ['Trip fuel', plan.tripFuel], ['Imported', plan.importedAt]
+    ];
+    rows.forEach(function (row) {
+      if (!row[1]) return;
+      var dt = document.createElement('dt'), dd = document.createElement('dd');
+      dt.textContent = row[0]; dd.textContent = row[1]; dl.appendChild(dt); dl.appendChild(dd);
+    });
+    box.appendChild(dl);
+    var detail = document.createElement('details'), summary = document.createElement('summary');
+    summary.textContent = 'Dispatch briefing details'; detail.appendChild(summary);
+    if (plan.pdfUrl) {
+      try {
+        var pdf = new URL(plan.pdfUrl);
+        if (pdf.protocol === 'https:') {
+          var link = document.createElement('a'); link.href = pdf.href; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = 'Open SimBrief OFP PDF'; detail.appendChild(link);
+        }
+      } catch (e) {}
+    }
+    (plan.weather || []).forEach(function (entry) { addBrief(detail, entry.heading, entry.text); });
+    (plan.notams || []).forEach(function (entry) { addBrief(detail, entry.heading, entry.text); });
+    if (plan.atcPlan) addBrief(detail, 'Filed ATC flight plan', plan.atcPlan);
+    if (plan.ofpText) {
+      var pre = document.createElement('pre'); pre.textContent = plan.ofpText;
+      var ofp = document.createElement('details'), ofpSummary = document.createElement('summary');
+      ofpSummary.textContent = 'Operational flight plan text'; ofp.appendChild(ofpSummary); ofp.appendChild(pre); detail.appendChild(ofp);
+    }
+    box.appendChild(detail);
+    if (preview) {
+      var actions = document.createElement('div'), accept = document.createElement('button'), dismiss = document.createElement('button');
+      actions.className = 'actions'; accept.type = dismiss.type = 'button'; accept.textContent = 'Import this reviewed OFP'; dismiss.textContent = 'Dismiss preview'; dismiss.className = 'secondary';
+      accept.addEventListener('click', function () { request('dispatch.accept'); });
+      dismiss.addEventListener('click', function () { request('dispatch.dismiss'); });
+      actions.appendChild(accept); actions.appendChild(dismiss); box.appendChild(actions);
+    }
+    container.appendChild(box);
+  }
+  function render(next) {
+    state = next; gate.hidden = true; app.hidden = false;
+    setConnection('connected', 'Connected · live state');
+    var sim = next.simulator || {}, dispatch = next.dispatch || {};
+    safeText('sim-state', sim.available ? (sim.onGround ? 'On ground' : 'In flight') : 'Simulator position unavailable');
+    safeText('aircraft', sim.aircraft);
+    safeText('altitude', sim.available ? number(sim.altitudeFt, ' ft') : '—');
+    safeText('speed', sim.available ? number(sim.groundSpeedKt, ' kt') : '—');
+    safeText('heading', sim.available ? number(sim.headingTrue, '°') : '—');
+    safeText('vertical-speed', sim.available ? number(sim.verticalSpeedFpm, ' fpm') : '—');
+    safeText('agl', sim.available ? number(sim.aglFt, ' ft') : '—');
+    safeText('latitude', sim.available ? number(sim.latitude, '°', 4) : '—');
+    safeText('longitude', sim.available ? number(sim.longitude, '°', 4) : '—');
+    var plan = dispatch.plan || null, preview = dispatch.preview || null;
+    safeText('active-route', plan ? [plan.origin, plan.destination].filter(Boolean).join(' → ') : 'No flight plan imported');
+    safeText('dispatch-status', dispatch.status || (dispatch.configured ? 'No imported OFP yet.' : 'Add a SimBrief ID in EFB-XP Settings to enable Dispatch.'));
+    renderPlan($('active-plan'), plan, false);
+    if (preview && !dispatch.previewOpen) {
+      $('preview-plan').replaceChildren();
+      var deferred = document.createElement('section'), note = document.createElement('p'), review = document.createElement('button');
+      deferred.className = 'plan'; note.textContent = 'A SimBrief OFP is waiting for review.';
+      review.type = 'button'; review.textContent = 'Review pending OFP';
+      review.addEventListener('click', function () { request('dispatch.review'); });
+      deferred.appendChild(note); deferred.appendChild(review); $('preview-plan').appendChild(deferred);
+    } else renderPlan($('preview-plan'), preview, true);
+    $('fetch-plan').disabled = !dispatch.configured || !!dispatch.busy;
+    $('fetch-plan').textContent = dispatch.busy ? 'Fetching latest OFP…' : 'Fetch latest OFP';
+    if (!preview) $('action-status').textContent = '';
+  }
+  function handleJson(text) {
+    var message;
+    try { message = JSON.parse(text); } catch (e) { $('action-status').textContent = 'Received an unreadable state update.'; return; }
+    if (message.type === 'state' && message.protocolVersion === SEMANTIC_VERSION) render(message);
+    else if (message.type === 'ack') $('action-status').textContent = 'Request queued in EFB-XP.';
+    else if (message.type === 'error') {
+      $('action-status').textContent = message.code === 'rate_limited'
+        ? 'Rate limited: ' + (message.message || 'Please wait before sending another action.')
+        : (message.message || 'The remote request was not accepted.');
+      if (message.code === 'protocol_version') showGate(message.message || 'Update this page to continue.', false, true);
+    }
+  }
+  function subscribe() { send([83, SEMANTIC_VERSION]); }
+  function handleHello(bytes) {
+    var status = bytes[1], text = bytes.length > 2 ? messageText(bytes, 2) : '';
+    if (status === 1) {
+      if (text) { try { localStorage.setItem(TOKEN_KEY, text); } catch (e) {} }
+      subscribe(); retryDelay = 1000; showGate('Connected. Loading EFB-XP state...', false);
+    } else if (status === 0 || status === 4) {
+      setConnection('connecting', 'Pairing required');
+      showGate(status === 4 ? 'The code was incorrect. Tries left: ' + text : 'Enter the 6-digit pairing code shown in X-Plane under Settings → Local Connect.', true, status === 4);
+    } else {
+      shouldReconnect = false; showGate(text || 'This device was not connected.', false, true);
+    }
+  }
   function connect() {
-    theme();
-    if (ws) { try { ws.onclose = null; ws.close(); } catch (e) {} }
-    stop = false; live = false; gotPicture = false;
-    var s = new WebSocket('wss://' + location.host + '/ws');
-    s.binaryType = 'arraybuffer';
-    ws = s;
-    s.onopen = function () {
-      var a = bytes(72, VERSION), tok = null;   // 'H'
-      try { tok = localStorage.getItem(TOKEN); } catch (e) {}
-      str(a, tok || ''); str(a, kind()); str(a, kind());
-      send(a);
+    if (!shouldReconnect) return;
+    window.clearTimeout(retryTimer);
+    setConnection('connecting', 'Connecting');
+    if (socket) { try { socket.onclose = null; socket.close(); } catch (e) {} }
+    var next;
+    try { next = new WebSocket('wss://' + location.host + '/ws'); }
+    catch (e) { scheduleReconnect(); return; }
+    next.binaryType = 'arraybuffer'; socket = next;
+    next.onopen = function () {
+      var token = ''; try { token = localStorage.getItem(TOKEN_KEY) || ''; } catch (e) {}
+      var kind = deviceKind(), out = [72, PAGE_VERSION];
+      encodeString(out, token); encodeString(out, 'EFB-XP on ' + kind); encodeString(out, kind);
+      next.send(toBytes(out));
     };
-    s.onmessage = function (e) {
-      var u = new Uint8Array(e.data);
-      if (u[0] === 104) hello(u);        // 'h'
-      else if (u[0] === 70) picture(u);  // 'F'
+    next.onmessage = function (event) {
+      if (typeof event.data === 'string') { handleJson(event.data); return; }
+      var bytes = new Uint8Array(event.data);
+      if (bytes[0] === 104) handleHello(bytes);
     };
-    s.onclose = function () {
-      if (ws !== s) return;
-      ws = null;
-      if (stop) return;
-      show('Connecting To EFB-XP', 'Looking for EFB-XP on your computer...');
-      setTimeout(function () { if (!ws && !stop) connect(); }, 2000);
+    next.onclose = function () {
+      if (socket !== next) return;
+      socket = null;
+      if (!shouldReconnect) return;
+      setConnection('connecting', 'Reconnecting');
+      showGate('Connection lost. Reconnecting to EFB-XP...', false);
+      scheduleReconnect();
     };
+    next.onerror = function () { try { next.close(); } catch (e) {} };
   }
-  function hello(u) {
-    var st = u[1], t = u.length > 2 ? text(u, 2) : '';
-    if (st === 1) {   // in (with the token, when this was the pairing)
-      if (t) { try { localStorage.setItem(TOKEN, t); } catch (e) {} }
-      live = true; code.blur();
-      show('Connected', 'Waiting for the tablet\'s picture...');
-      battery();
-    } else if (st === 0) show('Enter The Pairing Code', 'It is shown in X-Plane, on EFB-XP: Settings, Local Connect.', { code: true });
-    else if (st === 4) show('Enter The Pairing Code', 'It is shown in X-Plane, on EFB-XP: Settings, Local Connect.', { code: true, msg: 'That is not the code. Tries left: ' + t + '.' });
-    else { stop = true; reload = st === 2; show('Not Connected', '', { again: true, msg: t || 'The computer turned this device away.' }); try { ws.close(); } catch (e) {} }
+  function scheduleReconnect() {
+    if (!shouldReconnect || retryTimer) return;
+    retryTimer = window.setTimeout(function () { retryTimer = 0; connect(); }, retryDelay);
+    retryDelay = Math.min(15000, retryDelay * 2);
   }
-  function picture(u) {   // a piece of the tablet's picture: drawn in the order they came
-    var W = u[1] | (u[2] << 8), H = u[3] | (u[4] << 8), x = u[5] | (u[6] << 8), y = u[7] | (u[8] << 8), key = (u[13] & 1) !== 0;
-    typingNow((u[13] & 2) !== 0);   // (2: the tablet is typing, and wants this device's own keyboard)
-    var blob = new Blob([u.subarray(14)], { type: 'image/jpeg' });
-    chain = chain.then(function () { return createImageBitmap(blob); }).then(function (bmp) {
-      if (canvas.width !== W || canvas.height !== H) { if (!key) return; canvas.width = W; canvas.height = H; }
-      fullW = W; fullH = H;
-      ctx.drawImage(bmp, x, y);
-      if (bmp.close) bmp.close();
-      if (!gotPicture && live) { gotPicture = true; panel.style.display = 'none'; canvas.style.display = 'block'; fsShow(); }
-      fit();
-    }).catch(function () {});
-  }
-  var batt = null;
-  function battery() {
-    if (batt) { batt(); return; }
-    if (!navigator.getBattery) return;   // (iPhone and iPad browsers do not share it)
-    navigator.getBattery().then(function (b) {
-      batt = function () { send(bytes(66, Math.round(b.level * 100) + 1, b.charging ? 1 : 0)); };
-      b.addEventListener('levelchange', batt); b.addEventListener('chargingchange', batt);
-      batt();
-    }).catch(function () {});
-  }
-)XPT",
-R"XPT(
-  // ---- touches, scrolls and keys: sent as they are, placed as fractions of the picture ----
-  function at(e) { var r = canvas.getBoundingClientRect(); return [Math.max(0, Math.min(65535, Math.round((e.clientX - r.left) / r.width * 65535))), Math.max(0, Math.min(65535, Math.round((e.clientY - r.top) / r.height * 65535)))]; }
-  // ---- the device's own keyboard (when the tablet is set to use it): a hidden box raised by a tap, its typing sent on ----
-  var kb = $('kb'), kbbtn = $('kbbtn'), typing = false;
-  function typingNow(on) {
-    if (on === typing) return;
-    typing = on;
-    kbbtn.style.display = on ? 'block' : 'none';
-    if (!on && document.activeElement === kb) kb.blur();
-  }
-  function raiseKeys() { if (typing) { kb.value = ''; kb.focus({ preventScroll: true }); } }   // (only from a tap: browsers raise keyboards for those)
-  kbbtn.addEventListener('click', function (e) { e.preventDefault(); raiseKeys(); });
-  kb.addEventListener('input', function (e) {   // (phones: what was typed comes here, not as keys)
-    var t = e.inputType || '';
-    if (t === 'deleteContentBackward') send(bytes(73, 4, 8, 0));
-    else if (t === 'insertLineBreak' || t === 'insertParagraph') send(bytes(73, 4, 13, 0));
-    else if (e.data) for (var i = 0; i < e.data.length; ++i) { var c = e.data.charCodeAt(i); if (c >= 32 && c < 127) send(bytes(73, 5, c, 0)); }
-    kb.value = '';
+  pairForm.addEventListener('submit', function (event) {
+    event.preventDefault();
+    var value = code.value.replace(/\D/g, '').slice(0, 6);
+    if (value.length !== 6) { code.setCustomValidity('Enter all six digits.'); code.reportValidity(); return; }
+    code.setCustomValidity('');
+    var out = [80]; encodeString(out, value); send(out);
   });
-  // ---- full screen, where the browser allows it (Android, computers, iPad; an iPhone: Add To Home Screen instead) ----
-  var fsBtn = $('fs'), root = document.documentElement, fsIdle = null;
-  // (an iPhone's Safari has no full screen for pages: the button tells how, from the home screen; opened from there it is full already)
-  var canFs = !!(root.requestFullscreen || root.webkitRequestFullscreen), standalone = !!window.navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
-  var fsHint = $('fshint');
-  function inFs() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
-  function fsIcon() { var f = inFs(); $('fsin').style.display = f ? 'none' : ''; $('fsout').style.display = f ? '' : 'none'; fsBtn.setAttribute('aria-label', f ? 'Exit Full Screen' : 'Full Screen'); fsBtn.title = fsBtn.getAttribute('aria-label'); }
-  function fsShow() {   // always there while the tablet shows; bright after a touch or the mouse moving, then a little faded
-    if (standalone || !live) return;
-    fsBtn.style.display = 'flex'; fsBtn.style.opacity = '1';
-    clearTimeout(fsIdle); fsIdle = setTimeout(function () { fsBtn.style.opacity = '0.55'; }, 4000);
-  }
-  function toggleFs() {
-    if (!canFs) { fsHint.style.display = fsHint.style.display === 'block' ? 'none' : 'block'; setTimeout(function () { fsHint.style.display = 'none'; }, 7000); return; }
-    if (inFs()) { (document.exitFullscreen || document.webkitExitFullscreen).call(document); }
-    else { var p = (root.requestFullscreen || root.webkitRequestFullscreen).call(root); if (p && p.catch) p.catch(function () {}); }
-  }
-  fsBtn.addEventListener('click', function (e) { e.preventDefault(); toggleFs(); fsShow(); });
-  window.addEventListener('keydown', function (e) { if (e.key === 'F11' && canFs && live) { e.preventDefault(); toggleFs(); } }, true);   // (F11: the page itself full screen, its button in step)
-  document.addEventListener('fullscreenchange', function () { fsIcon(); setTimeout(fit, 60); });
-  document.addEventListener('webkitfullscreenchange', function () { fsIcon(); setTimeout(fit, 60); });
-  // EFB-XP: moves are sent once per screen refresh (a finger drags at 60 to 120 events a second); a move still waiting goes out
-  // before any press or release, so the order is kept
-  var pendMove = null, moveRaf = 0;
-  function flushMove() { if (pendMove) { var m = pendMove; pendMove = null; send(bytes(73, m[0], m[1] & 255, m[1] >> 8, m[2] & 255, m[2] >> 8)); } }
-  function ptr(k, e, touch) {   // 'I'
-    var p = at(e), kk = k | (touch ? 16 : 0);
-    if (k === 0) { pendMove = [kk, p[0], p[1]]; if (!moveRaf) moveRaf = requestAnimationFrame(function () { moveRaf = 0; flushMove(); }); return; }
-    flushMove();
-    send(bytes(73, kk, p[0] & 255, p[0] >> 8, p[1] & 255, p[1] >> 8));
-  }
-  canvas.addEventListener('pointermove', function (e) { if (!e.isPrimary || e.pointerType === 'touch') return; ptr(0, e, false); fsShow(); e.preventDefault(); });
-  canvas.addEventListener('pointerdown', function (e) { if (!e.isPrimary || e.pointerType === 'touch') return; try { canvas.setPointerCapture(e.pointerId); } catch (x) {} ptr(1, e, false); e.preventDefault(); });
-  canvas.addEventListener('pointerup', function (e) { if (!e.isPrimary || e.pointerType === 'touch') return; ptr(2, e, false); e.preventDefault(); });
-  canvas.addEventListener('pointercancel', function (e) { if (e.pointerType !== 'touch') send(bytes(73, 6)); });
-  canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
-  canvas.addEventListener('wheel', function (e) { send(bytes(73, 3, e.deltaY < 0 ? 1 : 0)); e.preventDefault(); }, { passive: false });
-  // a finger: a tap keeps still (within 10 px it stays where it went down); two fingers pinch (a scroll in or out)
-  var finger = null, down = null, still = true, pinch = 0;
-  function span(t) { return Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY); }
-  canvas.addEventListener('touchstart', function (e) {
-    e.preventDefault();
-    if (e.touches.length >= 2) { if (finger !== null) { ptr(2, down, true); finger = null; } pinch = span(e.touches); return; }
-    var t = e.changedTouches[0];
-    finger = t.identifier; still = true; down = { clientX: t.clientX, clientY: t.clientY };
-    fsShow();
-    ptr(0, down, true); ptr(1, down, true);
-  }, { passive: false });
-  canvas.addEventListener('touchmove', function (e) {
-    e.preventDefault();
-    if (e.touches.length >= 2 && pinch > 0) { var d = span(e.touches); if (d > pinch * 1.35) { send(bytes(73, 3, 1)); pinch = d; } else if (d < pinch / 1.35) { send(bytes(73, 3, 0)); pinch = d; } return; }
-    for (var i = 0; i < e.changedTouches.length; ++i) { var t = e.changedTouches[i]; if (t.identifier !== finger) continue;
-      if (still && Math.hypot(t.clientX - down.clientX, t.clientY - down.clientY) < 10) return;
-      still = false; down = { clientX: t.clientX, clientY: t.clientY }; ptr(0, down, true); }
-  }, { passive: false });
-  function lift(e) {
-    e.preventDefault();
-    if (e.touches.length < 2) pinch = 0;
-    for (var i = 0; i < e.changedTouches.length; ++i) { var t = e.changedTouches[i]; if (t.identifier !== finger) continue;
-      if (!still) down = { clientX: t.clientX, clientY: t.clientY };
-      ptr(2, down, true); finger = null; }
-    if (typing && document.activeElement !== kb) raiseKeys();   // (typing already: a tap on the picture raises the keyboard again)
-  }
-  canvas.addEventListener('touchend', lift, { passive: false });
-  canvas.addEventListener('touchcancel', lift, { passive: false });
-  // a keyboard on the device: the arrows, W A S D and Space play the tablet's games (pressed and let go, as on the computer)
-  var GAME = { ArrowLeft: 0, ArrowRight: 1, ArrowUp: 2, ArrowDown: 3, a: 0, d: 1, w: 2, s: 3, A: 0, D: 1, W: 2, S: 3, ' ': 4 };
-  function gameKey(e, on) { if (!live || e.target === code || e.target === kb || e.ctrlKey || e.metaKey || e.repeat) return false; var k = GAME[e.key]; if (k === undefined) return false; send(bytes(73, 7, k, on ? 1 : 0)); return true; }
-  window.addEventListener('keyup', function (e) { if (gameKey(e, false)) e.preventDefault(); });
-  window.addEventListener('keydown', function (e) {   // and it types into the tablet's text fields
-    if (e.target !== kb && gameKey(e, true) && e.key.indexOf('Arrow') === 0) { e.preventDefault(); return; }
-    if (!live || e.target === code || e.ctrlKey || e.metaKey) return;
-    if (e.key === 'Backspace') { send(bytes(73, 4, 8, 0)); e.preventDefault(); }
-    else if (e.key === 'Enter') { send(bytes(73, 4, 13, 0)); e.preventDefault(); }
-    else if (e.key.length === 1) { var c = e.key.charCodeAt(0); if (c >= 32 && c < 127) { send(bytes(73, 5, c, 0)); e.preventDefault(); } }
-  });
-  // ---- the pairing code: sent when the sixth digit is in ----
-  code.addEventListener('input', function () {
-    code.value = code.value.replace(/[^0-9]/g, '').slice(0, 6);
-    if (code.value.length === 6) { var a = bytes(80); str(a, code.value); send(a); $('msg').textContent = 'Checking...'; }   // 'P'
-  });
-  $('again').addEventListener('click', function () { if (reload) location.reload(); else { show('Connecting To EFB-XP', 'Looking for EFB-XP on your computer...'); connect(); } });
-  window.addEventListener('resize', function () { setTimeout(fit, 50); });
-  window.addEventListener('orientationchange', function () { setTimeout(fit, 250); });
-  document.addEventListener('visibilitychange', function () { if (!document.hidden && !ws && !stop) connect(); });   // back from sleep: at once
-  window.xptPhase = function () { return panel.style.display === 'none' ? 3 : code.style.display === 'block' ? 1 : $('again').style.display === 'block' ? 2 : 0; };   // (for the tests)
-  show('Connecting To EFB-XP', 'Looking for EFB-XP on your computer...');
+  code.addEventListener('input', function () { code.value = code.value.replace(/\D/g, '').slice(0, 6); code.setCustomValidity(''); });
+  $('fetch-plan').addEventListener('click', function () { request('dispatch.fetch'); });
+  $('retry').addEventListener('click', function () { window.location.reload(); });
+  document.addEventListener('visibilitychange', function () { if (!document.hidden && (!socket || socket.readyState > WebSocket.OPEN)) connect(); });
   connect();
-})();
+}());
 </script>
 </body>
 </html>
-)XPT"};
+)XPT"
+};
 
-}   // namespace xpt
+} // namespace xpt
