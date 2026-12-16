@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "http.h"
+#include "metar.h"
 
 namespace xpt {
 namespace {
@@ -39,7 +40,9 @@ void work() {
         while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' ')) body.pop_back();
         const size_t nl = body.find('\n');   // one report: the first line
         if (nl != std::string::npos) body.resize(nl);
-        if (ok && !body.empty()) a.raw = body;
+        wx::Report report;
+        if (ok && !body.empty() && wx::parseMetarResponse(icao, body, report)) a.raw = body;
+        else if (ok && !body.empty()) a.error = "The weather service returned an invalid METAR for " + icao + ".";
         else if (ok || status == 204) a.error = "No report found for " + icao + ".";
         else a.error = "Could not reach the weather service (" + (err.empty() ? "HTTP " + std::to_string(status) : err) + ").";
         std::lock_guard<std::mutex> l(g_m);

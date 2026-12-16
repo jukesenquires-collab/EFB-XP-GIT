@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cctype>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -3250,7 +3251,7 @@ void metarPage(ImDrawList* dl, const Fonts& f, const SimState& s, float w, float
     dl->AddRect(i0, i1, accentLite(160), 10.0f);
     if (g_metarInput.empty()) textAt(dl, f.body, i0.x + 14, i0.y + 11, kMuted, "ICAO code, e.g. KBOS");
     else textAt(dl, f.title, i0.x + 14, i0.y + 9, kInk, g_metarInput.c_str());
-    const bool can = g_metarInput.size() >= 3 && !s.metar.busy;
+    const bool can = g_metarInput.size() == 4 && !s.metar.busy;
     if (pill(dl, f, "##msearch", s.metar.busy ? "Searching" : "Search", ImVec2(i1.x + 10, i0.y + 2), ImVec2(ix + iw, i1.y - 2), can, can)) act.metarSearch = g_metarInput;
     const char* rowsK[4] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
     const float kg = 5, kw = std::floor((iw - 9 * kg) / 10), ky0 = i1.y + 14, kh = std::min(42.0f, std::floor((e.y - 14 - ky0 - 3 * kg) / 4));
@@ -3327,7 +3328,13 @@ void metarPage(ImDrawList* dl, const Fonts& f, const SimState& s, float w, float
     dl->AddText(f.mono, fontPx(f.mono), ImVec2(tx + 10, y + 8), IM_COL32(180, 230, 190, 255), m.raw.c_str(), nullptr, tw - 20);
     y += rs.y + 28;
     auto row = [&](const char* k, const char* v) { if (y + 20 > re.y - 8) return; textAt(dl, f.body, tx, y, kMuted, k); textRight(dl, f.bold, re.x - 14, y, kInk, v); y += 23; };
-    if (r.hour >= 0) { std::snprintf(b, sizeof b, "%02d:%02dZ", r.hour, r.minute); row("Observed", b); }
+    if (r.hour >= 0) {
+        std::snprintf(b, sizeof b, "%02d:%02dZ", r.hour, r.minute); row("Observed", b);
+        const int ageMinutes = (int)(wx::reportAgeSeconds(r, std::time(nullptr)) / 60.0);
+        if (ageMinutes >= 60) std::snprintf(b, sizeof b, "STALE (>60m) - %dh %02dm", ageMinutes / 60, ageMinutes % 60);
+        else std::snprintf(b, sizeof b, "%d min", ageMinutes);
+        row("Report age", b);
+    } else row("Report age", "Unknown");
     if (r.hasWind) {
         if (r.windKt < 1) std::snprintf(b, sizeof b, "calm");
         else if (r.windVariable) std::snprintf(b, sizeof b, "variable / %d kt", (int)std::lround(r.windKt));
