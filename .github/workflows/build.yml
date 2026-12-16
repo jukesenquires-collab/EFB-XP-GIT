@@ -77,14 +77,14 @@ jobs:
           if (!(Test-Path $installer)) { throw 'EFB-XP-Setup.exe was not produced' }
           $installRoot = Join-Path $env:RUNNER_TEMP 'efbxp-installer-smoke\Resources\plugins'
           $installLog = Join-Path $env:RUNNER_TEMP 'efbxp-installer-smoke.log'
-          & $installer /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$installRoot" "/LOG=$installLog"
+          & $installer /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART "/DIR=$installRoot" "/LOG=$installLog"
           if ($LASTEXITCODE -ne 0) { throw "Installer smoke test failed with exit code $LASTEXITCODE" }
           if (!(Test-Path (Join-Path $installRoot 'EFB-XP\win_x64\EFB-XP.xpl'))) {
-            Get-Content $installLog
+            if (Test-Path $installLog) { Get-Content $installLog } else { Write-Output 'Installer log was not created' }
             if (Test-Path $installRoot) { Get-ChildItem -LiteralPath $installRoot -Recurse | Select-Object -ExpandProperty FullName }
             throw 'Installer did not install the Windows plugin'
           }
-          if (!(Test-Path (Join-Path $env:ProgramFiles 'EFB-XP Remote\EFB-XP-Remote.exe'))) { throw 'Installer did not install the remote launcher' }
+          if (!(Test-Path (Join-Path $env:LOCALAPPDATA 'Programs\EFB-XP Remote\EFB-XP-Remote.exe'))) { throw 'Installer did not install the remote launcher' }
       - name: Package downloadable Windows ZIP
         if: runner.os == 'Windows'
         shell: pwsh
